@@ -282,7 +282,7 @@ func (g gate) shertEpairs() []string {
 }
 
 func (g gate) shertJails() []string {
-	names, _ := g.check(0, "/usr/sbin/jls", "name")
+	names, _ := g.check(0, "/usr/sbin/jls", "-d", "name")
 	var owned []string
 	for _, name := range strings.Fields(names) {
 		if instanceJail.MatchString(name) {

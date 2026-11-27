@@ -17,8 +17,17 @@ The suite covers:
 - **Runtime network.** `curl` reaches the HTTPS fixture with HTTP 200 under `--network bridge` and fails under `--network none`. `inspect` records the network mode.
 - **Build arguments.** `ARG BASE=alpine:3.24.4` and `FROM $BASE` build with the default and with `--build-arg BASE=docker.io/library/alpine:3.24.4`, and both resolve to the same digest. An unused `--build-arg` prints a warning.
 - **Negative cases.** `alpine:3.20`, `alpine@sha256:` followed by 64 zeros, and `quay.io/library/alpine:3.24.4` fail with a message naming the reference, and the tag stays absent. `apk add curl`, `apk add --no-cache -U curl`, `apk add --no-cache curl=8.0`, and `apk add --no-cache curl wget` fail in the shim, and the existing tag keeps its digest.
-- **Recovery.** The gate kills a bridge build during a `RUN`. After recovery, no epair with a `shert:` description and no Shert jail remains, and an unrelated epair created by the test survives. `shert0` and the `shert/nat` anchor are shared and may remain.
+- **Recovery.** The gate kills a bridge build during a `RUN`. After recovery, no epair with a `shert:` description and no active or dying Shert jail remains. An unrelated epair created by the test survives. `shert0` and the `shert/nat` anchor are shared and may remain.
 
 ## Verification record
 
-TODO: record both guest runs after they pass.
+On 2026-11-27, `go run ./cmd/shert-validate` exited 0 on both FreeBSD 15.1-RELEASE UTM guests using Rust 1.100.0 and Go 1.27.3. Both runs used the same source snapshot from `ba682fb` with the VNET teardown fix. Each guest passed all 28 Rust tests and the Go suite and built the release binaries. The amd64 guest used `OPENSSL_ia32cap=0` under QEMU.
+
+| UTM guest | M1 | M2 | Evidence directory |
+| --- | --- | --- | --- |
+| FreeBSD `arm64`, hardware virtualization | Passed in 47.81 s | Passed in 285.49 s | `artifacts/m2/freebsd-arm64/` |
+| FreeBSD `amd64`, software emulation | Passed in 219.72 s | Passed in 383.74 s | `artifacts/m2/freebsd-amd64/` |
+
+Both guests returned HTTP 200 with `--network bridge`. With `--network none`, `curl` exited 6 because it could not resolve the fixture hostname. The recovery checks confirmed that the killed build left no Shert jail or epair and that the unrelated epair survived. The collected `gate.log` files record the toolchain versions, source file hashes, and gate exit status. The `commands.log` files record individual checks.
+
+The original arm64 run reached the HTTPS fixture and exited 125 during teardown while FreeBSD still listed the jail as dying. Shert now waits up to five minutes per cleanup attempt for an owned bridge jail to disappear before releasing its resources. If teardown exceeds the deadline, the ownership record remains available for recovery.

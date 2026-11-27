@@ -13,6 +13,13 @@ pub(super) struct Mount {
     pub fsid: [i32; 2],
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum JailState {
+    Active,
+    #[cfg(any(target_os = "freebsd", test))]
+    Dying,
+}
+
 #[cfg(target_os = "freebsd")]
 mod platform {
     use super::super::network;
@@ -160,7 +167,11 @@ mod platform {
         Ok(())
     }
 
-    pub(in super::super) fn owns_jail(name: &str, root: &Path, token: &str) -> Result<bool> {
+    pub(in super::super) fn jail_state(
+        name: &str,
+        root: &Path,
+        token: &str,
+    ) -> Result<Option<JailState>> {
         let find_id = || -> Result<Option<i32>> {
             let data = checked(
                 command(JLS).args(["--libxo=json", "-d", "name", "jid"]),
@@ -179,7 +190,7 @@ mod platform {
                 .transpose()
         };
         let Some(id) = find_id()? else {
-            return Ok(false);
+            return Ok(None);
         };
         // Foreign jails can lack the custom parameter. Request it only on
         // the candidate jail. A dying jail may only be addressable by JID.
@@ -192,12 +203,13 @@ mod platform {
                 "name",
                 "path",
                 "meta.shert_token",
+                "dying",
             ]),
             None,
         );
         match candidate {
             Ok(data) => parse_jails(name, root, token, &data),
-            Err(_) if find_id()?.is_none() => Ok(false),
+            Err(_) if find_id()?.is_none() => Ok(None),
             Err(error) => Err(error),
         }
     }
@@ -562,19 +574,23 @@ fn jail_table(data: &[u8]) -> Result<Vec<serde_json::Value>> {
 }
 
 #[cfg(any(target_os = "freebsd", test))]
-fn parse_jails(name: &str, root: &Path, token: &str, data: &[u8]) -> Result<bool> {
-    use anyhow::ensure;
+fn parse_jails(name: &str, root: &Path, token: &str, data: &[u8]) -> Result<Option<JailState>> {
+    use anyhow::{bail, ensure};
     use serde_json::Value;
-    let mut found = false;
+    let mut found = None;
     for jail in jail_table(data)? {
         if jail.get("name").and_then(Value::as_str) == Some(name) {
             let path = jail.get("path").and_then(Value::as_str).map(Path::new);
             let owner = jail.get("meta.shert_token").and_then(Value::as_str);
             ensure!(
-                !found && path == Some(root) && owner == Some(token),
+                found.is_none() && path == Some(root) && owner == Some(token),
                 "jail {name} exists with different ownership"
             );
-            found = true;
+            found = Some(match jail.get("dying").and_then(Value::as_str) {
+                Some("false") => JailState::Active,
+                Some("true") => JailState::Dying,
+                _ => bail!("invalid FreeBSD jail state for {name}"),
+            });
         }
     }
     Ok(found)
@@ -640,7 +656,7 @@ mod platform {
         bail!("bridge networking requires FreeBSD 15.1")
     }
 
-    pub(in super::super) fn owns_jail(_: &str, _: &Path, _: &str) -> Result<bool> {
+    pub(in super::super) fn jail_state(_: &str, _: &Path, _: &str) -> Result<Option<JailState>> {
         bail!("jail cleanup requires FreeBSD 15.1")
     }
 
@@ -691,19 +707,17 @@ mod tests {
 
     #[test]
     fn requires_matching_path_and_token() -> Result<()> {
-        let list = br#"{"jail-information":{"jail":[{"name":"other","path":"/somewhere"},{"name":"shert-a","path":"/store/a","meta.shert_token":"secret"}]}}"#;
-        assert!(parse_jails(
-            "shert-a",
-            Path::new("/store/a"),
-            "secret",
-            list
-        )?);
-        assert!(!parse_jails(
-            "shert-b",
-            Path::new("/store/a"),
-            "secret",
-            list
-        )?);
+        let list = br#"{"jail-information":{"jail":[{"name":"other","path":"/somewhere"},{"name":"shert-a","path":"/store/a","meta.shert_token":"secret","dying":"false"},{"name":"shert-dying","path":"/store/a","meta.shert_token":"secret","dying":"true"}]}}"#;
+        let root = Path::new("/store/a");
+        assert_eq!(
+            parse_jails("shert-a", root, "secret", list)?,
+            Some(JailState::Active)
+        );
+        assert_eq!(
+            parse_jails("shert-dying", root, "secret", list)?,
+            Some(JailState::Dying)
+        );
+        assert_eq!(parse_jails("shert-b", root, "secret", list)?, None);
         assert!(parse_jails("shert-a", Path::new("/store/b"), "secret", list).is_err());
         assert!(parse_jails("shert-a", Path::new("/store/a"), "wrong", list).is_err());
         Ok(())

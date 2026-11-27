@@ -9,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
     process::Child,
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 mod host;
@@ -521,18 +521,28 @@ fn restore_dns(directory: &Path, rootfs: &Path, state: &mut Record) -> Result<()
 fn cleanup(directory: &Path, rootfs: &Path, action: &File, state: &mut Record) -> Result<()> {
     if state.jail_pending {
         let name = state.jail_name();
-        if host::owns_jail(&name, rootfs, &state.token)? {
-            host::stop_jail(directory, &name, action)?;
-            for _ in 0..40 {
-                if !host::owns_jail(&name, rootfs, &state.token)? {
-                    break;
-                }
-                thread::sleep(Duration::from_millis(50));
+        if let Some(jail) = host::jail_state(&name, rootfs, &state.token)? {
+            if jail == host::JailState::Active
+                && let Err(error) = host::stop_jail(directory, &name, action)
+                && host::jail_state(&name, rootfs, &state.token)? == Some(host::JailState::Active)
+            {
+                return Err(error);
             }
-            ensure!(
-                !host::owns_jail(&name, rootfs, &state.token)?,
-                "jail {name} still exists"
-            );
+            // A VNET jail can outlive its processes while FreeBSD drains TCP
+            // connections. Keep its resources until the jail is gone.
+            let (timeout, interval) = if state.bridge { (300, 250) } else { (2, 50) };
+            let timeout = Duration::from_secs(timeout);
+            let interval = Duration::from_millis(interval);
+            let deadline = Instant::now() + timeout;
+            while host::jail_state(&name, rootfs, &state.token)?.is_some() {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                ensure!(
+                    !remaining.is_zero(),
+                    "jail {name} still exists after {} seconds",
+                    timeout.as_secs()
+                );
+                thread::sleep(remaining.min(interval));
+            }
         }
         state.jail_pending = false;
         state.save(directory)?;
