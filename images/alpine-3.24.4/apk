@@ -1,0 +1,48 @@
+#!/bin/sh
+# Shert compat shim: the subset of Alpine apk that the FreeBSD compat image supports.
+# Supported: apk add --no-cache PKG [PKG], PKG in {curl, ca-certificates}.
+
+supported="curl ca-certificates"
+
+die() {
+	echo "apk: $*" >&2
+	exit 1
+}
+
+[ "$#" -gt 0 ] || die "missing subcommand; this image supports only: apk add --no-cache <$supported>"
+[ "$1" = add ] || die "unsupported subcommand '$1'; this image supports only: apk add --no-cache <$supported>"
+shift
+
+no_cache=
+mapped=
+seen=" "
+for arg in "$@"; do
+	case $arg in
+	--no-cache) no_cache=1; continue ;;
+	-*) die "unsupported option '$arg'; only --no-cache is supported" ;;
+	*[=\<\>~]*) die "version constraints are not supported: '$arg'; supported packages: $supported" ;;
+	esac
+	case $seen in
+	*" $arg "*) die "duplicate package '$arg'" ;;
+	esac
+	case $arg in
+	curl) mapped="$mapped curl" ;;
+	ca-certificates) mapped="$mapped ca_root_nss" ;;
+	*) die "unsupported package '$arg'; supported packages: $supported" ;;
+	esac
+	seen="$seen$arg "
+done
+
+[ -n "$no_cache" ] || die "--no-cache is required"
+[ -n "$mapped" ] || die "no packages given; supported packages: $supported"
+
+dbdir=${PKG_DBDIR:-/var/db/pkg}
+cache=$(mktemp -d) || die "cannot create a temporary package cache"
+# Keep local.sqlite (the installed-package record); drop downloads and repository catalogs.
+trap 'rm -rf "$cache" "$dbdir/repos"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# shellcheck disable=SC2086 # $mapped holds fixed, space-free package names
+env ASSUME_ALWAYS_YES=yes PKG_CACHEDIR="$cache" pkg install -y -r FreeBSD-ports $mapped
+exit $?
