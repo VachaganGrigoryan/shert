@@ -145,7 +145,7 @@ struct RefRecord {
     manifest_type: String,
 }
 
-fn architecture() -> Result<&'static str> {
+pub(crate) fn architecture() -> Result<&'static str> {
     match std::env::consts::ARCH {
         "x86_64" => Ok("amd64"),
         "aarch64" => Ok("arm64"),
@@ -211,7 +211,7 @@ fn digest_hex(digest: &str) -> Result<&str> {
     Ok(hex)
 }
 
-fn sha256(bytes: &[u8]) -> String {
+pub(crate) fn sha256(bytes: &[u8]) -> String {
     format!("sha256:{:x}", Sha256::digest(bytes))
 }
 
@@ -408,6 +408,7 @@ pub fn prepare_commit(
     before: &Path,
     after: &Path,
     config: Config,
+    mut annotations: BTreeMap<String, String>,
 ) -> Result<PreparedCommit> {
     let tag: oci_client::Reference = tag.parse()?;
     ensure!(tag.digest().is_none(), "build output must be tagged");
@@ -439,21 +440,21 @@ pub fn prepare_commit(
         history,
     };
     let config_descriptor = store_bytes(root, &serde_json::to_vec(&config_file)?, CONFIG)?;
+    // The OCI base annotations always name the actual FreeBSD parent.
+    annotations.insert(
+        "org.opencontainers.image.base.name".into(),
+        base.reference.clone(),
+    );
+    annotations.insert(
+        "org.opencontainers.image.base.digest".into(),
+        base.digest.clone(),
+    );
     let manifest = Manifest {
         schema_version: 2,
         media_type: Some(MANIFEST.into()),
         config: config_descriptor,
         layers: manifest_layers,
-        annotations: BTreeMap::from([
-            (
-                "org.opencontainers.image.base.name".into(),
-                base.reference.clone(),
-            ),
-            (
-                "org.opencontainers.image.base.digest".into(),
-                base.digest.clone(),
-            ),
-        ]),
+        annotations,
     };
     validate_config(&config_file, &manifest, false)?;
     let descriptor = store_bytes(root, &serde_json::to_vec(&manifest)?, MANIFEST)?;
@@ -504,6 +505,7 @@ mod tests {
             before.path(),
             after.path(),
             config.config,
+            BTreeMap::from([("dev.shert.mapping.requested".into(), "alpine:3.24.4".into())]),
         )?;
         let error = resolve(store.path(), "target")
             .err()
@@ -514,6 +516,14 @@ mod tests {
         assert_eq!(committed.digest, digest);
         assert_eq!(committed.config.cmd, ["/bin/echo", "success"]);
         assert!(committed.manifest.layers.is_empty());
+        assert_eq!(
+            committed.manifest.annotations["dev.shert.mapping.requested"],
+            "alpine:3.24.4"
+        );
+        assert_eq!(
+            committed.manifest.annotations["org.opencontainers.image.base.digest"],
+            base.digest
+        );
 
         let pending = prepare_commit(
             store.path(),
@@ -522,6 +532,7 @@ mod tests {
             before.path(),
             after.path(),
             Config::default(),
+            BTreeMap::new(),
         )?;
         assert_eq!(resolve(store.path(), "target")?.digest, digest);
         drop(pending);
@@ -534,7 +545,8 @@ mod tests {
                 &base,
                 before.path(),
                 after.path(),
-                Config::default()
+                Config::default(),
+                BTreeMap::new(),
             )
             .is_err()
         );

@@ -1,0 +1,10 @@
+# Built-in base-image mapping catalog (ADR-001). The format matches a
+# project's shert-images.toml, plus `revision`: builds record it as
+# "catalog:<revision>", so bump it on every change to this file.
+version = 1
+revision = "2026-11-27.1"
+
+# Targets stay empty until the FreeBSD compatibility images are published.
+[[image]]
+from = "alpine:3.24.4"
+targets = {}
