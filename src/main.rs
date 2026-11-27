@@ -189,7 +189,8 @@ fn build(root: &Path, context: &Path, file: Option<&Path>, tag: &str) -> Result<
     } else {
         Vec::new()
     };
-    let instance = runtime::Instance::new(root, true, runtime::Kind::Build)?;
+    let instance =
+        runtime::Instance::new(root, true, runtime::Kind::Build, runtime::Network::None)?;
     let result = (|| {
         // Both materializations are private. A RUN can never mutate the image store.
         let before = instance.rootfs.with_file_name("before");
@@ -269,7 +270,12 @@ fn finish<T>(result: Result<T>, cleanup: Result<()>) -> Result<T> {
 
 fn run(root: &Path, reference: &str, override_cmd: &[String], auto_remove: bool) -> Result<i32> {
     let image = image::resolve(root, reference)?;
-    let instance = runtime::Instance::new(root, auto_remove, runtime::Kind::Container)?;
+    let instance = runtime::Instance::new(
+        root,
+        auto_remove,
+        runtime::Kind::Container,
+        runtime::Network::None,
+    )?;
     eprintln!("container_id={}", instance.id);
     let result = (|| {
         image::unpack(root, &image, &instance.rootfs)?;
