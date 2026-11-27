@@ -1,8 +1,10 @@
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashSet,
     fs::{self, DirBuilder, File, OpenOptions, TryLockError},
     io::{self, Read, Write},
+    net::Ipv4Addr,
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     process::Child,
@@ -11,6 +13,9 @@ use std::{
 };
 
 mod host;
+mod network;
+
+pub use network::Network;
 
 const OWNER: &str = "owner.lock";
 const ACTION: &str = "action.lock";
@@ -45,6 +50,17 @@ enum Devfs {
     Mounted([i32; 2]),
 }
 
+/// Host side of the jail's epair. `Pending` is journaled before creation,
+/// when only the ownership description identifies the interface.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Epair {
+    #[default]
+    Clear,
+    Pending,
+    Created(String),
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct Record {
     id: String,
@@ -55,6 +71,14 @@ struct Record {
     auto_remove: bool,
     jail_pending: bool,
     devfs: Devfs,
+    #[serde(default)]
+    epair: Epair,
+    /// Reserved bridge address; other instances skip it while it is set.
+    #[serde(default)]
+    address: Option<Ipv4Addr>,
+    /// Pending restore of the image's /etc/resolv.conf.
+    #[serde(default)]
+    dns: Option<network::Saved>,
 }
 
 impl Record {
@@ -84,17 +108,22 @@ impl Record {
     fn jail_name(&self) -> String {
         format!("shert-{}", self.id)
     }
+
+    fn network_clear(&self) -> bool {
+        matches!(self.epair, Epair::Clear) && self.address.is_none() && self.dns.is_none()
+    }
 }
 
 pub struct Instance {
     pub id: String,
     pub rootfs: PathBuf,
     directory: PathBuf,
+    network: Network,
     _owner: File,
 }
 
 impl Instance {
-    pub fn new(root: &Path, removable: bool, kind: Kind) -> Result<Self> {
+    pub fn new(root: &Path, removable: bool, kind: Kind, network: Network) -> Result<Self> {
         let instances = instances_directory(root)?;
         let _registration = registration_lock(&instances)?;
         let id = random_id()?;
@@ -121,6 +150,9 @@ impl Instance {
             auto_remove: removable,
             jail_pending: false,
             devfs: Devfs::Clear,
+            epair: Epair::Clear,
+            address: None,
+            dns: None,
         }
         .save(&directory)?;
         File::open(&instances)?.sync_all()?;
@@ -128,6 +160,7 @@ impl Instance {
             id,
             rootfs,
             directory,
+            network,
             _owner: owner,
         })
     }
@@ -152,7 +185,13 @@ impl Instance {
             );
             let stdout_file = append_log(&self.directory, STDOUT_LOG)?;
             let stderr_file = append_log(&self.directory, STDERR_LOG)?;
-            prepare(&self.directory, &self.rootfs, &action, &mut state)?;
+            prepare(
+                &self.directory,
+                &self.rootfs,
+                &self.network,
+                &action,
+                &mut state,
+            )?;
             // Publish running under the same lock used by stop. Once the lock
             // is released, the workload has been spawned and stop may proceed.
             state.status = Status::Running;
@@ -194,6 +233,19 @@ impl Instance {
         let action = action_lock(&self.directory)?;
         let mut state = Record::read(&self.directory, &self.id)?;
         apply(&mut state, &action)
+    }
+
+    /// Put back the image's `/etc/resolv.conf` after `--network bridge`.
+    ///
+    /// The build path must call this before diffing the rootfs
+    /// (`image::prepare_commit`). Every `execute` already restores it during
+    /// cleanup, so this is an idempotent guard; `finish` also restores it.
+    #[allow(dead_code, reason = "called by the --network build wiring")]
+    pub fn restore_dns(&self) -> Result<()> {
+        self.with_resources(|state, _| {
+            ensure!(!state.jail_pending, "instance jail is still active");
+            restore_dns(&self.directory, &self.rootfs, state)
+        })
     }
 
     pub fn finish(self, status: Option<i32>) -> Result<()> {
@@ -278,6 +330,7 @@ fn recover_instance(directory: &Path, id: &str) -> Result<()> {
     ) && !state.disposable()
         && !state.jail_pending
         && matches!(state.devfs, Devfs::Clear)
+        && state.network_clear()
     {
         return Ok(());
     }
@@ -342,7 +395,13 @@ pub fn remove(root: &Path, id: &str) -> Result<()> {
     erase(&directory, id)
 }
 
-fn prepare(directory: &Path, rootfs: &Path, action: &File, state: &mut Record) -> Result<()> {
+fn prepare(
+    directory: &Path,
+    rootfs: &Path,
+    network: &Network,
+    action: &File,
+    state: &mut Record,
+) -> Result<()> {
     ensure!(
         rootfs.canonicalize()? == rootfs,
         "unexpected jail root path"
@@ -370,7 +429,89 @@ fn prepare(directory: &Path, rootfs: &Path, action: &File, state: &mut Record) -
     state.devfs = Devfs::Mounted(mounts[0].fsid);
     state.jail_pending = true;
     state.save(directory)?;
-    host::create_jail(&state.jail_name(), &state.token, rootfs, action)
+    let Network::Bridge { dns } = network else {
+        return host::create_jail(&state.jail_name(), &state.token, rootfs, None, action);
+    };
+    let interface = attach_network(directory, rootfs, dns, action, state)?;
+    let address = state.address.context("missing bridge address")?;
+    host::create_jail(
+        &state.jail_name(),
+        &state.token,
+        rootfs,
+        Some(&interface),
+        action,
+    )?;
+    host::configure_jail_network(&state.jail_name(), &interface, address, action)
+}
+
+/// Inject DNS and attach an epair to `shert0`, journaling each resource
+/// before it exists. Returns the jail side of the epair.
+fn attach_network(
+    directory: &Path,
+    rootfs: &Path,
+    dns: &[Ipv4Addr],
+    action: &File,
+    state: &mut Record,
+) -> Result<String> {
+    ensure!(state.network_clear(), "stale instance network state");
+    let servers = network::nameservers(dns)?;
+    host::check_network()?;
+    let instances = directory.parent().context("invalid runtime directory")?;
+    {
+        let store = instances.parent().context("invalid runtime directory")?;
+        let shared = open_lock(&store.join("network.lock"), true)?;
+        shared.lock()?;
+        host::ensure_shared(&shared)?;
+    }
+    state.dns = Some(network::save_resolv(rootfs, directory)?);
+    state.save(directory)?;
+    network::write_resolv(rootfs, &servers)?;
+    {
+        // Allocation and the journal entry share the registration lock, so
+        // concurrent instances always observe each other's reservation.
+        let _registration = registration_lock(instances)?;
+        let used = used_addresses(instances)?;
+        state.address =
+            Some(network::allocate(&used).context("bridge network address pool is exhausted")?);
+        state.epair = Epair::Pending;
+        state.save(directory)?;
+    }
+    let host_side = host::create_epair(&state.token, action)?;
+    state.epair = Epair::Created(host_side.clone());
+    state.save(directory)?;
+    host::attach_epair(&host_side, action)?;
+    Ok(network::peer(&host_side))
+}
+
+fn used_addresses(instances: &Path) -> Result<HashSet<Ipv4Addr>> {
+    let mut used = HashSet::new();
+    for entry in fs::read_dir(instances)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(id) = name.to_str().filter(|name| valid_id(name)) else {
+            continue;
+        };
+        // shortcut: an unreadable record's reservation is ignored; recovery
+        // reports it. Upgrade if corrupt records with live epairs appear.
+        if let Ok(Record {
+            address: Some(address),
+            ..
+        }) = Record::read(&entry.path(), id)
+        {
+            used.insert(address);
+        }
+    }
+    Ok(used)
+}
+
+fn restore_dns(directory: &Path, rootfs: &Path, state: &mut Record) -> Result<()> {
+    if let Some(saved) = &state.dns {
+        network::restore_resolv(rootfs, directory, saved)?;
+        state.dns = None;
+        state.save(directory)?;
+        network::remove_backup(directory)?;
+    }
+    Ok(())
 }
 
 fn cleanup(directory: &Path, rootfs: &Path, action: &File, state: &mut Record) -> Result<()> {
@@ -390,6 +531,22 @@ fn cleanup(directory: &Path, rootfs: &Path, action: &File, state: &mut Record) -
             );
         }
         state.jail_pending = false;
+        state.save(directory)?;
+    }
+
+    if !matches!(state.epair, Epair::Clear) || state.address.is_some() {
+        // A vanished or retagged interface is not ours to destroy.
+        let owned = match &state.epair {
+            Epair::Clear => Vec::new(),
+            Epair::Pending => host::owned_epairs(&state.token)?,
+            Epair::Created(name) if host::owns_epair(name, &state.token)? => vec![name.clone()],
+            Epair::Created(_) => Vec::new(),
+        };
+        for name in owned {
+            host::destroy_epair(&name, action)?;
+        }
+        state.epair = Epair::Clear;
+        state.address = None;
         state.save(directory)?;
     }
 
@@ -417,7 +574,7 @@ fn cleanup(directory: &Path, rootfs: &Path, action: &File, state: &mut Record) -
         state.devfs = Devfs::Clear;
         state.save(directory)?;
     }
-    Ok(())
+    restore_dns(directory, rootfs, state)
 }
 
 fn wait_for_payload(
@@ -628,8 +785,8 @@ mod tests {
     #[test]
     fn recovery_skips_owner_and_recovers_interruption() -> Result<()> {
         let store = tempfile::tempdir()?;
-        let live = Instance::new(store.path(), false, Kind::Container)?;
-        let lost = Instance::new(store.path(), false, Kind::Container)?;
+        let live = Instance::new(store.path(), false, Kind::Container, Network::None)?;
+        let lost = Instance::new(store.path(), false, Kind::Container, Network::None)?;
         let lost_id = lost.id.clone();
         drop(lost);
 
@@ -649,13 +806,13 @@ mod tests {
     #[test]
     fn disposable_instances_and_tombstones_are_removed() -> Result<()> {
         let store = tempfile::tempdir()?;
-        let build = Instance::new(store.path(), true, Kind::Build)?;
+        let build = Instance::new(store.path(), true, Kind::Build, Network::None)?;
         let path = build.directory.clone();
         drop(build);
         recover(store.path())?;
         assert!(!path.try_exists()?);
 
-        let temporary = Instance::new(store.path(), true, Kind::Container)?;
+        let temporary = Instance::new(store.path(), true, Kind::Container, Network::None)?;
         let id = temporary.id.clone();
         temporary.finish(None)?;
         assert!(inspect(store.path(), &id).is_err());
@@ -665,11 +822,11 @@ mod tests {
     #[test]
     fn unrecoverable_record_does_not_block_other_instances() -> Result<()> {
         let store = tempfile::tempdir()?;
-        let malformed = Instance::new(store.path(), true, Kind::Build)?;
+        let malformed = Instance::new(store.path(), true, Kind::Build, Network::None)?;
         let corrupt = malformed.directory.join(RECORD);
         fs::write(&corrupt, b"not a runtime record")?;
         drop(malformed);
-        let abandoned = Instance::new(store.path(), true, Kind::Build)?;
+        let abandoned = Instance::new(store.path(), true, Kind::Build, Network::None)?;
         let abandoned_path = abandoned.directory.clone();
         drop(abandoned);
 

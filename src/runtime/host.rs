@@ -2,6 +2,7 @@ use super::Kind;
 use anyhow::Result;
 use std::{
     fs::File,
+    net::Ipv4Addr,
     path::{Path, PathBuf},
     process::Child,
 };
@@ -14,11 +15,13 @@ pub(super) struct Mount {
 
 #[cfg(target_os = "freebsd")]
 mod platform {
+    use super::super::network;
     use super::*;
     use anyhow::{Context, ensure};
     use std::{
         ffi::OsStr,
-        fs, io,
+        fs,
+        io::{self, Write},
         mem::MaybeUninit,
         os::{
             fd::AsRawFd,
@@ -31,6 +34,8 @@ mod platform {
     const JAIL: &str = "/usr/sbin/jail";
     const JEXEC: &str = "/usr/sbin/jexec";
     const JLS: &str = "/usr/sbin/jls";
+    const IFCONFIG: &str = "/sbin/ifconfig";
+    const PFCTL: &str = "/sbin/pfctl";
     const PATH: &str = "/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin";
 
     fn command(binary: &str) -> Command {
@@ -40,6 +45,14 @@ mod platform {
     }
 
     fn checked(command: &mut Command, lock: Option<&File>) -> Result<Vec<u8>> {
+        checked_with(command, lock, None)
+    }
+
+    fn checked_with(
+        command: &mut Command,
+        lock: Option<&File>,
+        input: Option<&[u8]>,
+    ) -> Result<Vec<u8>> {
         if let Some(lock) = lock {
             let fd = lock.as_raw_fd();
             // SAFETY: pre_exec runs in the child between fork and exec. The
@@ -55,9 +68,21 @@ mod platform {
                 });
             }
         }
-        let output = command
-            .output()
-            .with_context(|| format!("launch {:?}", command.get_program()))?;
+        let output = match input {
+            None => command.output(),
+            Some(input) => (|| {
+                let mut child = command
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()?;
+                if let Some(mut stdin) = child.stdin.take() {
+                    stdin.write_all(input)?;
+                }
+                child.wait_with_output()
+            })(),
+        }
+        .with_context(|| format!("launch {:?}", command.get_program()))?;
         ensure!(
             output.status.success(),
             "{:?} returned {}: {}",
@@ -103,29 +128,32 @@ mod platform {
         name: &str,
         token: &str,
         root: &Path,
+        vnet: Option<&str>,
         lock: &File,
     ) -> Result<()> {
         let mut path = std::ffi::OsString::from("path=");
         path.push(root);
+        let mut jail = command(JAIL);
+        jail.args(["-c", "-q"])
+            .arg(format!("name={name}"))
+            .arg(path)
+            .arg(format!("host.hostname={name}"))
+            .arg(format!("meta.shert_token={token}"))
+            .arg("persist");
+        match vnet {
+            Some(interface) => jail.arg("vnet").arg(format!("vnet.interface={interface}")),
+            None => jail.args(["ip4=disable", "ip6=disable"]),
+        };
         checked(
-            command(JAIL)
-                .args(["-c", "-q"])
-                .arg(format!("name={name}"))
-                .arg(path)
-                .arg(format!("host.hostname={name}"))
-                .arg(format!("meta.shert_token={token}"))
-                .args([
-                    "persist",
-                    "ip4=disable",
-                    "ip6=disable",
-                    "devfs_ruleset=4",
-                    "enforce_statfs=2",
-                    "children.max=0",
-                    "allow.mount=0",
-                    "allow.raw_sockets=0",
-                    "allow.set_hostname=0",
-                    "allow.reserved_ports=0",
-                ]),
+            jail.args([
+                "devfs_ruleset=4",
+                "enforce_statfs=2",
+                "children.max=0",
+                "allow.mount=0",
+                "allow.raw_sockets=0",
+                "allow.set_hostname=0",
+                "allow.reserved_ports=0",
+            ]),
             Some(lock),
         )?;
         Ok(())
@@ -306,6 +334,173 @@ mod platform {
         }
     }
 
+    fn text(output: Vec<u8>) -> Result<String> {
+        String::from_utf8(output).context("non-UTF-8 output from a FreeBSD utility")
+    }
+
+    fn sysctl(name: &str) -> Option<String> {
+        let output = checked(command("/sbin/sysctl").args(["-n", name]), None).ok()?;
+        Some(text(output).ok()?.trim().to_owned())
+    }
+
+    fn interfaces() -> Result<Vec<String>> {
+        let names = text(checked(command(IFCONFIG).arg("-l"), None)?)?;
+        Ok(names.split_whitespace().map(str::to_owned).collect())
+    }
+
+    /// Host prerequisites for `--network bridge`. Shert never edits pf.conf
+    /// or rc.conf; each failure says what the administrator must change.
+    pub(in super::super) fn check_network() -> Result<()> {
+        ensure!(
+            sysctl("kern.features.vimage").as_deref() == Some("1"),
+            "--network bridge needs a kernel with VIMAGE (kern.features.vimage=1)"
+        );
+        checked(
+            command("/sbin/kldload").args(["-n", "if_bridge", "if_epair", "pf"]),
+            None,
+        )
+        .context(
+            "--network bridge needs the if_bridge, if_epair and pf kernel modules \
+             (add them to kld_list in /etc/rc.conf)",
+        )?;
+        ensure!(
+            sysctl("net.inet.ip.forwarding").as_deref() == Some("1"),
+            "--network bridge needs IPv4 forwarding: run `sysctl net.inet.ip.forwarding=1` \
+             and set gateway_enable=\"YES\" in /etc/rc.conf"
+        );
+        let info = checked(command(PFCTL).args(["-s", "info"]), None)
+            .and_then(text)
+            .unwrap_or_default();
+        ensure!(
+            network::pf_enabled(&info),
+            "--network bridge needs pf enabled: run `pfctl -e` (or `service pf onestart`) \
+             and set pf_enable=\"YES\" in /etc/rc.conf"
+        );
+        let nat = text(checked(command(PFCTL).args(["-s", "nat"]), None)?)?;
+        ensure!(
+            network::references_anchor(&nat),
+            "--network bridge needs the main pf ruleset to contain `nat-anchor \"shert/*\"`: \
+             add it to /etc/pf.conf and reload with `pfctl -f /etc/pf.conf`"
+        );
+        Ok(())
+    }
+
+    /// Create or reuse bridge shert0 and load the NAT anchor. The caller
+    /// holds the store-wide network lock.
+    pub(in super::super) fn ensure_shared(lock: &File) -> Result<()> {
+        let bridge = network::BRIDGE;
+        if !interfaces()?.iter().any(|name| name == bridge) {
+            checked(
+                command(IFCONFIG).args(["bridge", "create", "name", bridge]),
+                Some(lock),
+            )?;
+        }
+        let (is_bridge, has_gateway) =
+            network::bridge_state(&text(checked(command(IFCONFIG).arg(bridge), None)?)?);
+        ensure!(is_bridge, "interface {bridge} exists but is not a bridge");
+        if !has_gateway {
+            checked(
+                command(IFCONFIG)
+                    .args([bridge, "inet"])
+                    .arg(format!("{}/16", network::GATEWAY))
+                    .arg("alias"),
+                Some(lock),
+            )?;
+        }
+        checked(command(IFCONFIG).args([bridge, "up"]), Some(lock))?;
+        let route = checked(
+            command("/sbin/route").args(["-n", "get", "-inet", "default"]),
+            None,
+        )
+        .context("--network bridge needs an IPv4 default route for NAT egress")?;
+        let route = text(route)?;
+        let egress =
+            network::route_interface(&route).context("the default route has no interface")?;
+        checked_with(
+            command(PFCTL).args(["-a", network::NAT_ANCHOR, "-f", "-"]),
+            Some(lock),
+            Some(network::nat_rule(egress)?.as_bytes()),
+        )?;
+        Ok(())
+    }
+
+    /// Create an epair whose host side carries the ownership description.
+    pub(in super::super) fn create_epair(token: &str, lock: &File) -> Result<String> {
+        let output = checked(
+            command(IFCONFIG)
+                .args(["epair", "create", "description"])
+                .arg(network::owner_description(token))
+                .arg("up"),
+            Some(lock),
+        )?;
+        network::epair_name(&text(output)?)
+    }
+
+    pub(in super::super) fn attach_epair(name: &str, lock: &File) -> Result<()> {
+        checked(
+            command(IFCONFIG).args([network::BRIDGE, "addm", name]),
+            Some(lock),
+        )?;
+        Ok(())
+    }
+
+    pub(in super::super) fn owns_epair(name: &str, token: &str) -> Result<bool> {
+        let present = || -> Result<bool> { Ok(interfaces()?.iter().any(|known| known == name)) };
+        if !present()? {
+            return Ok(false);
+        }
+        match checked(command(IFCONFIG).arg(name), None) {
+            Ok(output) => Ok(network::description(&text(output)?)
+                == Some(network::owner_description(token).as_str())),
+            Err(_) if !present()? => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Host-side epairs tagged with this token, for a creation that was
+    /// journaled as pending before its name was known.
+    pub(in super::super) fn owned_epairs(token: &str) -> Result<Vec<String>> {
+        let mut owned = Vec::new();
+        for name in interfaces()? {
+            if network::is_epair_a(&name) && owns_epair(&name, token)? {
+                owned.push(name);
+            }
+        }
+        Ok(owned)
+    }
+
+    pub(in super::super) fn destroy_epair(name: &str, lock: &File) -> Result<()> {
+        checked(command(IFCONFIG).args([name, "destroy"]), Some(lock))?;
+        Ok(())
+    }
+
+    pub(in super::super) fn configure_jail_network(
+        jail: &str,
+        interface: &str,
+        address: Ipv4Addr,
+        lock: &File,
+    ) -> Result<()> {
+        let address = format!("{address}/16");
+        let gateway = network::GATEWAY.to_string();
+        for arguments in [
+            ["/sbin/ifconfig", interface, "inet", address.as_str(), "up"],
+            ["/sbin/ifconfig", "lo0", "inet", "127.0.0.1/8", "up"],
+        ] {
+            checked(command(JEXEC).arg(jail).args(arguments), Some(lock))?;
+        }
+        checked(
+            command(JEXEC).arg(jail).args([
+                "/sbin/route",
+                "-q",
+                "add",
+                "default",
+                gateway.as_str(),
+            ]),
+            Some(lock),
+        )?;
+        Ok(())
+    }
+
     static SIGNALLED: AtomicBool = AtomicBool::new(false);
     extern "C" fn signal_handler(_: libc::c_int) {
         SIGNALLED.store(true, Ordering::Relaxed);
@@ -400,8 +595,51 @@ mod platform {
         bail!("jail cleanup requires FreeBSD 15.1")
     }
 
-    pub(in super::super) fn create_jail(_: &str, _: &str, _: &Path, _: &File) -> Result<()> {
+    pub(in super::super) fn create_jail(
+        _: &str,
+        _: &str,
+        _: &Path,
+        _: Option<&str>,
+        _: &File,
+    ) -> Result<()> {
         bail!("jail execution requires FreeBSD 15.1")
+    }
+
+    pub(in super::super) fn check_network() -> Result<()> {
+        bail!("bridge networking requires FreeBSD 15.1")
+    }
+
+    pub(in super::super) fn ensure_shared(_: &File) -> Result<()> {
+        bail!("bridge networking requires FreeBSD 15.1")
+    }
+
+    pub(in super::super) fn create_epair(_: &str, _: &File) -> Result<String> {
+        bail!("bridge networking requires FreeBSD 15.1")
+    }
+
+    pub(in super::super) fn attach_epair(_: &str, _: &File) -> Result<()> {
+        bail!("bridge networking requires FreeBSD 15.1")
+    }
+
+    pub(in super::super) fn owns_epair(_: &str, _: &str) -> Result<bool> {
+        bail!("bridge network cleanup requires FreeBSD 15.1")
+    }
+
+    pub(in super::super) fn owned_epairs(_: &str) -> Result<Vec<String>> {
+        bail!("bridge network cleanup requires FreeBSD 15.1")
+    }
+
+    pub(in super::super) fn destroy_epair(_: &str, _: &File) -> Result<()> {
+        bail!("bridge network cleanup requires FreeBSD 15.1")
+    }
+
+    pub(in super::super) fn configure_jail_network(
+        _: &str,
+        _: &str,
+        _: Ipv4Addr,
+        _: &File,
+    ) -> Result<()> {
+        bail!("bridge networking requires FreeBSD 15.1")
     }
 
     pub(in super::super) fn owns_jail(_: &str, _: &Path, _: &str) -> Result<bool> {
