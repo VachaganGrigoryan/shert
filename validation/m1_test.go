@@ -34,41 +34,7 @@ type gate struct {
 }
 
 func TestM1(t *testing.T) {
-	if os.Getenv("SHERT_M1") != "1" {
-		t.Skip("set SHERT_M1=1 on the FreeBSD guest")
-	}
-	if runtime.GOOS != "freebsd" || (runtime.GOARCH != "amd64" && runtime.GOARCH != "arm64") || os.Geteuid() != 0 {
-		t.Fatal("the M1 suite requires root in a FreeBSD amd64 or arm64 guest")
-	}
-	binary, err := filepath.Abs(os.Getenv("SHERT_BIN"))
-	must(t, err)
-	if os.Getenv("SHERT_BIN") == "" {
-		t.Fatal("SHERT_BIN must point to the installed pair")
-	}
-	area := os.Getenv("SHERT_EVIDENCE")
-	if area == "" {
-		t.Fatal("SHERT_EVIDENCE must point to the guest evidence directory")
-	}
-	must(t, os.MkdirAll(area, 0755))
-	log, err := os.Create(filepath.Join(area, "commands.log"))
-	must(t, err)
-	defer log.Close()
-	store, err := os.MkdirTemp("", "shert-m1-store-")
-	must(t, err)
-	g := gate{t: t, command: binary, store: store, evidence: log}
-	t.Cleanup(func() {
-		// Never have testing.TempDir traverse a store that may still contain a mount.
-		if t.Failed() {
-			t.Logf("retained store for diagnosis at %s", store)
-			return
-		}
-		mounts, err := exec.Command("/sbin/mount", "-p").Output()
-		if err != nil || bytes.Contains(mounts, []byte(store+"/")) {
-			t.Errorf("retained store at %s because mount cleanup could not be verified", store)
-			return
-		}
-		must(t, os.RemoveAll(store))
-	})
+	g := newGate(t, "M1")
 	versions, _ := g.check(0, "/bin/freebsd-version", "-kru")
 	for _, version := range strings.Fields(versions) {
 		if !strings.HasPrefix(version, "15.1-RELEASE") {
@@ -102,18 +68,7 @@ func TestM1(t *testing.T) {
 	write(t, ctx, "payload/omitted", "skip me\n")
 	write(t, ctx, "Dockerfile", "INVALID default selection must prefer Shertfile\n")
 
-	handler := registry.New()
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// The in-memory test registry omits the Distribution API's upload Location.
-		if repository, _, ok := strings.Cut(r.URL.Path, "/blobs/uploads/"); ok && r.Method == http.MethodPut {
-			if digest := r.URL.Query().Get("digest"); digest != "" {
-				w.Header().Set("Location", repository+"/blobs/"+digest)
-			}
-		}
-		handler.ServeHTTP(w, r)
-	}))
-	defer server.Close()
-	reg := strings.TrimPrefix(server.URL, "http://")
+	reg := startRegistry(t)
 	first, second := reg+"/shert:first", reg+"/shert:second"
 	g.shert(0, "build", "-t", first, ctx)
 	write(t, ctx, "Dockerfile", recipe)
@@ -173,6 +128,61 @@ func TestM1(t *testing.T) {
 		t.Fatal("failed build replaced previously published tag")
 	}
 	g.lifecycle(first)
+}
+
+// newGate skips unless SHERT_<milestone>=1 and opens the evidence log and a private store.
+func newGate(t *testing.T, milestone string) gate {
+	if os.Getenv("SHERT_"+milestone) != "1" {
+		t.Skipf("set SHERT_%s=1 on the FreeBSD guest", milestone)
+	}
+	if runtime.GOOS != "freebsd" || (runtime.GOARCH != "amd64" && runtime.GOARCH != "arm64") || os.Geteuid() != 0 {
+		t.Fatalf("the %s suite requires root in a FreeBSD amd64 or arm64 guest", milestone)
+	}
+	binary, err := filepath.Abs(os.Getenv("SHERT_BIN"))
+	must(t, err)
+	if os.Getenv("SHERT_BIN") == "" {
+		t.Fatal("SHERT_BIN must point to the installed pair")
+	}
+	area := os.Getenv("SHERT_EVIDENCE")
+	if area == "" {
+		t.Fatal("SHERT_EVIDENCE must point to the guest evidence directory")
+	}
+	must(t, os.MkdirAll(area, 0755))
+	log, err := os.Create(filepath.Join(area, "commands.log"))
+	must(t, err)
+	t.Cleanup(func() { _ = log.Close() })
+	store, err := os.MkdirTemp("", "shert-"+strings.ToLower(milestone)+"-store-")
+	must(t, err)
+	t.Cleanup(func() {
+		// Never have testing.TempDir traverse a store that may still contain a mount.
+		if t.Failed() {
+			t.Logf("retained store for diagnosis at %s", store)
+			return
+		}
+		mounts, err := exec.Command("/sbin/mount", "-p").Output()
+		if err != nil || bytes.Contains(mounts, []byte(store+"/")) {
+			t.Errorf("retained store at %s because mount cleanup could not be verified", store)
+			return
+		}
+		must(t, os.RemoveAll(store))
+	})
+	return gate{t: t, command: binary, store: store, evidence: log}
+}
+
+// startRegistry serves a disposable in-memory registry on loopback and returns its host:port.
+func startRegistry(t *testing.T) string {
+	handler := registry.New()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// The in-memory test registry omits the Distribution API's upload Location.
+		if repository, _, ok := strings.Cut(r.URL.Path, "/blobs/uploads/"); ok && r.Method == http.MethodPut {
+			if digest := r.URL.Query().Get("digest"); digest != "" {
+				w.Header().Set("Location", repository+"/blobs/"+digest)
+			}
+		}
+		handler.ServeHTTP(w, r)
+	}))
+	t.Cleanup(server.Close)
+	return strings.TrimPrefix(server.URL, "http://")
 }
 
 func (g gate) lifecycle(image string) {
@@ -318,7 +328,7 @@ func (g gate) shert(code int, args ...string) (string, string) {
 
 func (g gate) check(code int, bin string, args ...string) (string, string) {
 	g.t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute) // M2 package installs run under emulation
 	defer cancel()
 	cmd := exec.CommandContext(ctx, bin, args...)
 	var stdout, stderr bytes.Buffer
@@ -329,10 +339,21 @@ func (g gate) check(code int, bin string, args ...string) (string, string) {
 	}
 	status := cmd.ProcessState.ExitCode()
 	fmt.Fprintf(g.evidence, "%q\nexit=%d\n%s%s\n", cmd.Args, status, stdout.String(), stderr.String())
-	if status != code {
+	if status != code && (code != failure || status == 0) {
 		g.t.Fatalf("%q exit %d, want %d: %v\n%s%s", cmd.Args, status, code, err, &stdout, &stderr)
 	}
 	return stdout.String(), stderr.String()
+}
+
+// failure as the expected exit code of check or shert accepts any non-zero status.
+const failure = -1000
+
+// logf records a gate step in commands.log and the test transcript.
+func (g gate) logf(format string, args ...any) {
+	g.t.Helper()
+	message := fmt.Sprintf(format, args...)
+	fmt.Fprintf(g.evidence, "# %s\n", message)
+	g.t.Log(message)
 }
 
 func containerID(t *testing.T, stderr string) string {

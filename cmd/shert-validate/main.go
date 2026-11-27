@@ -1,4 +1,4 @@
-// Command shert-validate builds the M1 preview and runs its release gates.
+// Command shert-validate builds the preview and runs the M1 and M2 release gates.
 package main
 
 import (
@@ -15,31 +15,27 @@ import (
 )
 
 func main() {
-	out := flag.String("out", filepath.Join("artifacts", "m1", "freebsd-"+runtime.GOARCH), "output and evidence directory")
+	platform := "freebsd-" + runtime.GOARCH
+	out := flag.String("out", filepath.Join("artifacts", "m1", platform), "M1 output and evidence directory")
+	m2Out := flag.String("m2-out", filepath.Join("artifacts", "m2", platform), "M2 evidence directory")
+	m2 := flag.Bool("m2", true, "run the M2 gate after M1")
 	flag.Parse()
-	if err := validate(*out); err != nil {
+	if err := validate(*out, *m2Out, *m2); err != nil {
 		fmt.Fprintln(os.Stderr, "shert-validate:", err)
 		os.Exit(1)
 	}
 }
 
-func validate(path string) error {
-	if runtime.GOOS != "freebsd" || (runtime.GOARCH != "amd64" && runtime.GOARCH != "arm64") || os.Geteuid() != 0 {
-		return fmt.Errorf("run as root in a FreeBSD 15.1 amd64 or arm64 guest")
+// transcript opens dir/validation.log and returns a runner that logs each command to it.
+func transcript(dir string) (func(env []string, args ...string) error, func() error, error) {
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return nil, nil, err
 	}
-	out, err := filepath.Abs(path)
+	file, err := os.Create(filepath.Join(dir, "validation.log"))
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
-	if err := os.MkdirAll(out, 0755); err != nil {
-		return err
-	}
-	transcript, err := os.Create(filepath.Join(out, "validation.log"))
-	if err != nil {
-		return err
-	}
-	defer transcript.Close()
-	stream := io.MultiWriter(os.Stdout, transcript)
+	stream := io.MultiWriter(os.Stdout, file)
 	run := func(env []string, args ...string) error {
 		fmt.Fprintf(stream, "%q\n", args)
 		cmd := exec.Command(args[0], args[1:]...)
@@ -51,13 +47,29 @@ func validate(path string) error {
 		}
 		return err
 	}
+	return run, file.Close, nil
+}
+
+func validate(path, m2Path string, m2 bool) error {
+	if runtime.GOOS != "freebsd" || (runtime.GOARCH != "amd64" && runtime.GOARCH != "arm64") || os.Geteuid() != 0 {
+		return fmt.Errorf("run as root in a FreeBSD 15.1 amd64 or arm64 guest")
+	}
+	out, err := filepath.Abs(path)
+	if err != nil {
+		return err
+	}
+	run, closeLog, err := transcript(out)
+	if err != nil {
+		return err
+	}
+	defer closeLog()
 	for _, args := range [][]string{
 		{"cargo", "test", "--locked"},
 		{"go", "test", "./..."},
 		{"cargo", "build", "--locked", "--release", "--target-dir", filepath.Join(out, "cargo")},
 		{"go", "build", "-trimpath", "-o", filepath.Join(out, "shert-dockerfile"), "./cmd/shert-dockerfile"},
 	} {
-		if err := run([]string{"SHERT_M1=0"}, args...); err != nil {
+		if err := run([]string{"SHERT_M1=0", "SHERT_M2=0"}, args...); err != nil {
 			return err
 		}
 	}
@@ -69,7 +81,21 @@ func validate(path string) error {
 		"go", "test", "-count=1", "-timeout=30m", "-run=^TestM1$", "-v", "./validation"); err != nil {
 		return err
 	}
-	return packagePreview(out)
+	if err := packagePreview(out); err != nil || !m2 {
+		return err
+	}
+	m2Out, err := filepath.Abs(m2Path)
+	if err != nil {
+		return err
+	}
+	runM2, closeM2, err := transcript(m2Out)
+	if err != nil {
+		return err
+	}
+	defer closeM2()
+	// SHERT_M2_HTTPS_URL, when set, passes through to the gate.
+	return runM2([]string{"SHERT_M2=1", "SHERT_BIN=" + binary, "SHERT_EVIDENCE=" + m2Out},
+		"go", "test", "-count=1", "-timeout=90m", "-run=^TestM2$", "-v", "./validation")
 }
 
 func packagePreview(out string) error {
