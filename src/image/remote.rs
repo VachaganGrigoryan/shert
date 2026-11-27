@@ -33,7 +33,7 @@ struct Platform {
 }
 
 impl Index {
-    fn select(self) -> Result<Descriptor> {
+    fn select(self, reference: &Reference) -> Result<Descriptor> {
         ensure!(self.schema_version == 2, "unsupported image index schema");
         let arch = architecture()?;
         let mut matches = self.manifests.into_iter().filter(|entry| {
@@ -43,9 +43,12 @@ impl Index {
                 .is_some_and(|p| p.os == "freebsd" && p.architecture == arch)
                 && MANIFESTS.contains(&entry.descriptor.media_type.as_str())
         });
-        let selected = matches
-            .next()
-            .with_context(|| format!("image index has no freebsd/{arch} manifest"))?;
+        let selected = matches.next().with_context(|| {
+            format!(
+                "{reference} has no freebsd/{arch} image; a Linux base image needs an exact \
+                     mapping rule in shert-images.toml at the build context root"
+            )
+        })?;
         ensure!(
             matches.next().is_none(),
             "image index has multiple freebsd/{arch} manifests"
@@ -120,7 +123,7 @@ pub fn pull(root: &Path, reference: &str) -> Result<String> {
         }
         let document: serde_json::Value = serde_json::from_slice(&initial)?;
         let (bytes, fallback_type) = if document.get("manifests").is_some() {
-            let selected = serde_json::from_value::<Index>(document)?.select()?;
+            let selected = serde_json::from_value::<Index>(document)?.select(&reference)?;
             digest_hex(&selected.digest)?;
             let child_ref = reference.clone_with_digest(selected.digest.clone());
             let (bytes, reported) = client
@@ -297,13 +300,26 @@ mod tests {
             "schemaVersion": 2,
             "manifests": [desc("linux", "linux", arch), desc("wrong", "freebsd", "386"), desc("correct", "freebsd", arch)]
         });
+        let reference: Reference = "alpine:3.24.4".parse().unwrap();
         assert_eq!(
             serde_json::from_value::<Index>(doc)
                 .unwrap()
-                .select()
+                .select(&reference)
                 .unwrap()
                 .digest,
             "correct"
         );
+        let linux =
+            serde_json::json!({"schemaVersion": 2, "manifests": [desc("linux", "linux", arch)]});
+        let message = serde_json::from_value::<Index>(linux)
+            .unwrap()
+            .select(&reference)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            message.contains("docker.io/library/alpine:3.24.4"),
+            "{message}"
+        );
+        assert!(message.contains("shert-images.toml"), "{message}");
     }
 }

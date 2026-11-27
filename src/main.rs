@@ -1,5 +1,6 @@
 mod context;
 mod image;
+mod mapping;
 mod runtime;
 
 use std::io::Write;
@@ -243,7 +244,15 @@ fn build(root: &Path, context: &Path, file: Option<&Path>, tag: &str) -> Result<
             outcome
                 .with_context(|| format!("{}:{} {}", recipe_path.display(), step.line, step.op))?;
         }
-        image::prepare_commit(root, tag, &base, &before, &instance.rootfs, config)
+        image::prepare_commit(
+            root,
+            tag,
+            &base,
+            &before,
+            &instance.rootfs,
+            config,
+            Default::default(),
+        )
     })();
     finish(result, instance.finish(None))?.publish(root)
 }
