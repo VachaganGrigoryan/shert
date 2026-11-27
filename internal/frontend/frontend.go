@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"path"
+	"sort"
 	"strings"
 
 	"github.com/moby/buildkit/frontend/dockerfile/instructions"
@@ -16,16 +17,17 @@ import (
 	"github.com/moby/patternmatcher/ignorefile"
 )
 
-const protocolVersion = 1
+const protocolVersion = 2
 
 type request struct {
-	Version   int      `json:"version"`
-	Operation string   `json:"operation"`
-	Recipe    string   `json:"recipe"`
-	Env       []string `json:"env"`
-	Workdir   string   `json:"workdir"`
-	Patterns  string   `json:"patterns"`
-	Paths     []string `json:"paths"`
+	Version   int               `json:"version"`
+	Operation string            `json:"operation"`
+	Recipe    string            `json:"recipe"`
+	Env       []string          `json:"env"`
+	Workdir   string            `json:"workdir"`
+	Patterns  string            `json:"patterns"`
+	Paths     []string          `json:"paths"`
+	BuildArgs map[string]string `json:"build_args"`
 }
 
 type response struct {
@@ -33,6 +35,7 @@ type response struct {
 	Base         string         `json:"base,omitempty"`
 	Instructions *[]instruction `json:"instructions,omitempty"`
 	Included     *[]string      `json:"included,omitempty"`
+	Unused       []string       `json:"unused_build_args,omitempty"`
 	Error        string         `json:"error,omitempty"`
 }
 
@@ -69,11 +72,11 @@ func handleRequest(input io.Reader) (response, error) {
 
 	switch req.Operation {
 	case "parse", "resolve":
-		stage, err := parseRecipe(req.Recipe)
+		stage, base, unused, err := parseRecipe(req.Recipe, req.BuildArgs)
 		if err != nil {
 			return response{}, err
 		}
-		result := response{Base: stage.BaseName}
+		result := response{Base: base, Unused: unused}
 		if req.Operation == "resolve" {
 			resolved, err := resolveInstructions(stage, req.Env, req.Workdir)
 			if err != nil {
@@ -90,66 +93,116 @@ func handleRequest(input io.Reader) (response, error) {
 	}
 }
 
-func parseRecipe(recipe string) (instructions.Stage, error) {
+// parseRecipe returns the single stage, its base reference after meta ARG expansion,
+// and the sorted build-arg keys that no meta ARG declares.
+func parseRecipe(recipe string, buildArgs map[string]string) (instructions.Stage, string, []string, error) {
 	data := []byte(recipe)
 	if _, _, location, ok := parser.DetectSyntax(data); ok {
-		return instructions.Stage{}, fmt.Errorf("line %d: # syntax is unsupported in M1", max(1, location[0].Start.Line))
+		return instructions.Stage{}, "", nil, fmt.Errorf("line %d: # syntax is unsupported in M2", max(1, location[0].Start.Line))
 	}
 	for _, key := range []string{"escape", "check"} {
 		if _, _, location, ok := parser.ParseDirective(key, data); ok {
-			return instructions.Stage{}, fmt.Errorf("line %d: # %s is unsupported in M1", location[0].Start.Line, key)
+			return instructions.Stage{}, "", nil, fmt.Errorf("line %d: # %s is unsupported in M2", location[0].Start.Line, key)
 		}
 	}
 	parsed, err := parser.Parse(strings.NewReader(recipe))
 	if err != nil {
 		var located *parser.LocationError
 		if errors.As(err, &located) && len(located.Locations) > 0 && len(located.Locations[0]) > 0 {
-			return instructions.Stage{}, fmt.Errorf("line %d: %w", max(1, located.Locations[0][0].Start.Line), err)
+			return instructions.Stage{}, "", nil, fmt.Errorf("line %d: %w", max(1, located.Locations[0][0].Start.Line), err)
 		}
-		return instructions.Stage{}, err
+		return instructions.Stage{}, "", nil, err
 	}
+	seenFrom := false
 	for _, node := range parsed.AST.Children {
 		op := strings.ToUpper(node.Value)
 		switch op {
-		case "FROM", "RUN", "COPY", "WORKDIR", "ENV", "CMD":
+		case "FROM":
+			seenFrom = true
+		case "ARG":
+			if seenFrom {
+				return instructions.Stage{}, "", nil, fmt.Errorf("line %d: ARG after FROM is unsupported in M2", node.StartLine)
+			}
+		case "RUN", "COPY", "WORKDIR", "ENV", "CMD":
 		default:
-			return instructions.Stage{}, fmt.Errorf("line %d: %s is unsupported in M1", node.StartLine, op)
+			return instructions.Stage{}, "", nil, fmt.Errorf("line %d: %s is unsupported in M2", node.StartLine, op)
 		}
 		if len(node.Flags) > 0 {
-			return instructions.Stage{}, fmt.Errorf("line %d: %s options are unsupported in M1", node.StartLine, op)
+			return instructions.Stage{}, "", nil, fmt.Errorf("line %d: %s options are unsupported in M2", node.StartLine, op)
 		}
 		if len(node.Heredocs) > 0 {
-			return instructions.Stage{}, fmt.Errorf("line %d: %s heredocs are unsupported in M1", node.StartLine, op)
+			return instructions.Stage{}, "", nil, fmt.Errorf("line %d: %s heredocs are unsupported in M2", node.StartLine, op)
 		}
 	}
-	stages, _, err := instructions.Parse(parsed.AST, linter.New(&linter.Config{SkipAll: true}))
+	stages, metaArgs, err := instructions.Parse(parsed.AST, linter.New(&linter.Config{SkipAll: true}))
 	if err != nil {
-		return instructions.Stage{}, err
+		return instructions.Stage{}, "", nil, err
 	}
 	if len(stages) != 1 {
-		return instructions.Stage{}, errors.New("a build needs exactly one FROM stage in M1")
+		return instructions.Stage{}, "", nil, errors.New("a build needs exactly one FROM stage in M2")
 	}
 	stage := stages[0]
 	line := stage.Location[0].Start.Line
 	if stage.Name != "" {
-		return instructions.Stage{}, fmt.Errorf("line %d: FROM aliases are unsupported in M1", line)
+		return instructions.Stage{}, "", nil, fmt.Errorf("line %d: FROM aliases are unsupported in M2", line)
 	}
-	if strings.EqualFold(stage.BaseName, "scratch") || strings.Contains(stage.BaseName, "$") {
-		return instructions.Stage{}, fmt.Errorf("line %d: FROM requires a literal native image reference in M1", line)
+	// Mirrors BuildKit dockerfile2llb buildMetaArgs: an override wins whenever present, even empty.
+	lexer := shell.NewLex(parsed.EscapeToken)
+	var bound []string
+	declared := map[string]bool{}
+	for _, cmd := range metaArgs {
+		for _, arg := range cmd.Args {
+			declared[arg.Key] = true
+			if value, ok := buildArgs[arg.Key]; ok {
+				bound = append(bound, arg.Key+"="+value)
+			} else if arg.Value != nil {
+				result, err := lexer.ProcessWordWithMatches(*arg.Value, shell.EnvsFromSlice(bound))
+				if err != nil {
+					return instructions.Stage{}, "", nil, fmt.Errorf("line %d: ARG: %w", cmd.Location()[0].Start.Line, err)
+				}
+				bound = append(bound, arg.Key+"="+result.Result)
+			}
+		}
+	}
+	match, err := lexer.ProcessWordWithMatches(stage.BaseName, shell.EnvsFromSlice(bound))
+	if err != nil {
+		return instructions.Stage{}, "", nil, fmt.Errorf("line %d: FROM: %w", line, err)
+	}
+	if len(match.Unmatched) > 0 {
+		names := make([]string, 0, len(match.Unmatched))
+		for name := range match.Unmatched {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		return instructions.Stage{}, "", nil, fmt.Errorf("line %d: FROM uses undeclared or unset build arguments: %s", line, strings.Join(names, ", "))
+	}
+	base := match.Result
+	if base == "" {
+		return instructions.Stage{}, "", nil, fmt.Errorf("line %d: FROM base name (%s) should not be blank", line, stage.BaseName)
+	}
+	if strings.EqualFold(base, "scratch") {
+		return instructions.Stage{}, "", nil, fmt.Errorf("line %d: FROM scratch is unsupported in M2", line)
 	}
 	for _, cmd := range stage.Commands {
 		switch typed := cmd.(type) {
 		case *instructions.RunCommand:
 			if len(typed.CmdLine) == 0 || typed.CmdLine[0] == "" {
-				return instructions.Stage{}, fmt.Errorf("line %d: RUN requires a command", cmd.Location()[0].Start.Line)
+				return instructions.Stage{}, "", nil, fmt.Errorf("line %d: RUN requires a command", cmd.Location()[0].Start.Line)
 			}
 		case *instructions.CmdCommand:
 			if typed.PrependShell && len(typed.CmdLine) == 0 {
-				return instructions.Stage{}, fmt.Errorf("line %d: CMD requires a command or JSON array", cmd.Location()[0].Start.Line)
+				return instructions.Stage{}, "", nil, fmt.Errorf("line %d: CMD requires a command or JSON array", cmd.Location()[0].Start.Line)
 			}
 		}
 	}
-	return stage, nil
+	var unused []string
+	for key := range buildArgs {
+		if !declared[key] {
+			unused = append(unused, key)
+		}
+	}
+	sort.Strings(unused)
+	return stage, base, unused, nil
 }
 
 func resolveInstructions(stage instructions.Stage, baseEnv []string, workdir string) ([]instruction, error) {
