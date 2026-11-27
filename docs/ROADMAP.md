@@ -2,13 +2,13 @@
 
 ## Current baseline
 
-Shert is at the documentation stage. The [compatibility matrix](COMPATIBILITY.md) records planned behavior and the evidence required to claim support. The [README](../README.md) shows the intended build workflows.
+The M1 implementation targets the release gates below. The [compatibility matrix](COMPATIBILITY.md) records planned behavior and the evidence required to claim support. The [README](../README.md) shows the intended build workflows.
 
 FreeBSD 15.1 on `amd64` and `arm64` is the initial validation target. FreeBSD provides jails, VNET networking, and official OCI images for both architectures. Podman, Buildah, and `ocijail` provide reference implementations for comparison with Shert. [FreeBSD Handbook](https://docs.freebsd.org/en/books/handbook/containers/) · [OCI FreeBSD runtime configuration](https://github.com/opencontainers/runtime-spec/blob/v1.3.0/config-freebsd.md)
 
 ## M1 Native engine preview
 
-- Implement the `shert` CLI and engine in Go. Shert owns build execution, image storage, jail lifecycle, networking, and volumes. A FreeBSD-specific Go package wraps base jail tools. Evaluate BuildKit's parser and instruction packages and `go-containerregistry`. Compile the candidates and pass parser and OCI fixtures on both target architectures before pinning them. Require `go test ./...` on both architectures for the native preview. [Implementation language decision](decisions/002-implementation-language.md)
+- Build the Rust CLI and engine, with a Go BuildKit frontend and validation harness. Exercise the parser, OCI fixtures, and jail adapter on both target architectures. Run `cargo test --locked`, `go test ./...`, and the full guest acceptance suite for the native preview. [Implementation language decision](decisions/003-rust-engine-go-frontend.md) · [Validation procedure](M1-VALIDATION.md)
 - Pull the README's FreeBSD base tag and verify each host selects the matching manifest from the upstream index. Push a FreeBSD OCI image and verify its manifest, platform, and content digests. Build the same recipe as `Shertfile` and `Dockerfile` on each architecture. Verify equivalent image configuration and filesystem contents, plus file selection and ignore-file precedence.
 - Run, inspect, stop, and remove the built image's container. Compare logs and exit status with the test workload. Exercise a failed start and an interrupted cleanup. Verify recovery removes resources owned by the failed operation and preserves unrelated jails and mounts.
 

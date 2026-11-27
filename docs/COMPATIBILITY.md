@@ -1,6 +1,6 @@
 # Shert compatibility
 
-Shert is in the documentation stage. This matrix tracks the planned behavior of the `shert` CLI, build files, OCI images, and Docker clients. See the [roadmap](ROADMAP.md) for release gates and the [native engine and image mapping decision](decisions/001-native-engine-and-image-mapping.md) for the design.
+The M1 preview passed on both target architectures. [M1 verification record](M1-VALIDATION.md#verification-record). This matrix tracks the planned behavior of the `shert` CLI, build files, OCI images, and Docker clients. See the [roadmap](ROADMAP.md) for release gates and the [native engine and image mapping decision](decisions/001-native-engine-and-image-mapping.md) for the design.
 
 Every planned row targets FreeBSD 15.1 on both `amd64` and `arm64` unless the row specifies a narrower or deferred target. A **planned** row becomes **verified** once its gate passes on each claimed target and the matrix links to the evidence. **Platform-limited** means the feature depends on host behavior and needs its own FreeBSD contract or a platform diagnostic. Record Docker, BuildKit, and Compose reference versions alongside parity results.
 
@@ -10,9 +10,9 @@ Command names establish the interface. Flag semantics, standard output, error be
 
 | Commands or flags | Status | Acceptance evidence |
 | --- | --- | --- |
-| `version`, `build -f FILE -t TAG CONTEXT` | Planned M1 | Version output identifies Shert. Explicit and default build files produce the expected tagged image. |
-| `run`, `run --rm`, `inspect`, `stop`, `rm`, `logs` | Planned M1 | Run a native image, inspect runtime state, read output, propagate the command's exit status, stop gracefully, and remove associated jail resources. Verify automatic cleanup with `--rm`. |
-| `pull`, `push` | Planned M1 | Pull a native OCI base, build, push to a test registry, and pull the result by digest on the matching platform. |
+| `version`, `build -f FILE -t TAG CONTEXT` | Verified M1 | Version output identifies Shert. Explicit and default build files produce the expected tagged image. |
+| `run`, `run --rm`, `inspect`, `stop`, `rm`, `logs` | Verified M1 | Run a native image, inspect runtime state, read output, propagate the command's exit status, stop gracefully, and remove associated jail resources. Verify automatic cleanup with `--rm`. |
+| `pull`, `push` | Verified M1 | Pull a native OCI base, build, push to a test registry, and pull the result by digest on the matching platform. |
 | `build --build-arg` and mapped `FROM` references | Planned M2 | Build the unchanged Alpine fixture and a separate argument-expanded variant. Report the native image substitution. |
 | `create`, `start`, `restart`, `kill`, `ps`, `exec`, `attach`, `wait` | Planned M3 | Exercise lifecycle transitions, signals, detached processes, interactive I/O, listing and filtering, and error or exit propagation. |
 | Runtime options such as `--name`, `-d`, `-it`, `-e`, `--env-file`, `--workdir`, `--user`, and `--entrypoint` | Planned M3 | Verify container identity, detached operation, terminal behavior, environment, working directory, user selection, and argument ordering. |
@@ -29,7 +29,7 @@ The syntax gate compares parsed form and diagnostics with the pinned reference w
 
 | Syntax or input | Status | Acceptance evidence |
 | --- | --- | --- |
-| `FROM`, `RUN`, `COPY`, `WORKDIR`, `ENV`, `CMD` | Planned M1 | Build a single-stage recipe from a native base under both filenames. Verify local context copying, shell and JSON forms for `RUN` and `CMD`, working directory, environment, and output. |
+| `FROM`, `RUN`, `COPY`, `WORKDIR`, `ENV`, `CMD` | Verified M1 | Build a single-stage recipe from a native base under both filenames. Verify local context copying, shell and JSON forms for `RUN` and `CMD`, working directory, environment, and output. |
 | `ARG` before `FROM` and mapped native base resolution | Planned M2 | Expand build arguments before exact reference lookup. Exercise defaults and explicit overrides. Verify the selected native digest and platform. |
 | Stage-scoped `ARG`, `FROM ... AS`, `FROM scratch`, `FROM --platform`, and `COPY --from` | Planned M3 | Verify argument scope, stage selection and reuse, empty bases, explicit native platforms, and copy sources from both stages and supported external images. Stage aliases and `scratch` bypass image mapping. Reject external images for an unsupported platform. |
 | `ADD`, `COPY` options, and non-local contexts | Planned M3 | Compare supported archive extraction, source types, checksums, ownership, and modes with the reference. Test context confinement and unsupported remote input diagnostics. |
@@ -38,7 +38,7 @@ The syntax gate compares parsed form and diagnostics with the pinned reference w
 | `# syntax`, `# escape`, `# check`, and heredocs | Planned M3 | Gate directive values and syntax versions individually. Compare line handling, diagnostics and heredoc behavior with the pinned reference. |
 | BuildKit mounts, cache, secrets, SSH, and exporters | Planned M3 | Gate supported `RUN --mount` types and export options individually. Verify cache hits and invalidation, expected output formats, and absence of credentials from resulting layers. |
 
-Versioned frontend features, Buildx commands and drivers, and BuildKit protocol behavior each require their own evidence. The BuildKit parser is a candidate dependency for the shared grammar. [BuildKit](https://github.com/moby/buildkit) · [Docker Buildx](https://docs.docker.com/reference/cli/docker/buildx/)
+Versioned frontend features, Buildx commands and drivers, and BuildKit protocol behavior each require their own evidence. The Go frontend uses the BuildKit parser for the shared grammar. [BuildKit](https://github.com/moby/buildkit) · [Docker Buildx](https://docs.docker.com/reference/cli/docker/buildx/)
 
 ## Linux image references and OCI interoperability
 
@@ -46,7 +46,7 @@ For a supported `FROM` reference, Shert expands build arguments and normalizes t
 
 | Feature | Status | Acceptance evidence |
 | --- | --- | --- |
-| Native manifests, upstream image index consumption, layer storage, and registry transfer | Planned M1 | Pull the README base tag and select the matching manifest from the upstream index on each host. Verify the published OCI config reports `freebsd` and the matching architecture. Round-trip through a registry, verify digests, and run the retrieved image in a jail. |
+| Native manifests, upstream image index consumption, layer storage, and registry transfer | Verified M1 | Pull the README base tag and select the matching manifest from the upstream index on each host. Verify the published OCI config reports `freebsd` and the matching architecture. Round-trip through a registry, verify digests, and run the retrieved image in a jail. |
 | Exact Alpine image substitution | Planned M2 | Map `alpine:3.24.4` and its canonical `docker.io/library/alpine:3.24.4` spelling to the same FreeBSD base. Exercise the project override and show that an unrelated registry, tag, or digest without a matching rule produces a diagnostic. |
 | Alpine package shim | Planned M2 | Reach the configured FreeBSD package source from the build jail and build the unchanged `RUN apk add --no-cache curl ca-certificates` fixture. Verify `curl` reaches and trusts the HTTPS endpoint from the runtime jail. Inspect the new layer for retained package downloads or cache indexes. Exercise unsupported options, packages, and version constraints, including a mixed supported and unsupported package list. A failed shim invocation must produce no successful layer. |
 | Multi-architecture image indexes | Planned M3 | Publish one index containing verified `freebsd/amd64` and `freebsd/arm64` descriptors. Pull without a platform override and run the matching image on each host. Track foreign-architecture builds and emulation separately. |

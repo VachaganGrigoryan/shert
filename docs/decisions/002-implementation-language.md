@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted on 2026-11-27. Library versions will be selected in the native preview after testing on FreeBSD.
+Accepted on 2026-11-27. Superseded by [ADR-003](003-rust-engine-go-frontend.md).
 
 ## Context
 

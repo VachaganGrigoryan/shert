@@ -12,7 +12,7 @@ FreeBSD provides jails and official FreeBSD OCI images. Docker users expect fami
 
 ### Engine and build files
 
-- Shert owns the CLI, jail lifecycle, image storage, build execution, networking, and volumes. The Go engine starts with a narrow adapter around FreeBSD's base jail tools. Podman, Buildah, and `ocijail` serve as behavior and interoperability references. [FreeBSD jail tools](https://man.freebsd.org/cgi/man.cgi?query=jail&sektion=8) · [OCI FreeBSD runtime configuration](https://github.com/opencontainers/runtime-spec/blob/v1.3.0/config-freebsd.md)
+- Shert owns the CLI, jail lifecycle, image storage, build execution, networking, and volumes. The engine starts with a narrow adapter around FreeBSD's base jail tools. Podman, Buildah, and `ocijail` serve as behavior and interoperability references. [FreeBSD jail tools](https://man.freebsd.org/cgi/man.cgi?query=jail&sektion=8) · [OCI FreeBSD runtime configuration](https://github.com/opencontainers/runtime-spec/blob/v1.3.0/config-freebsd.md)
 - One versioned Dockerfile language and build pipeline accepts `Shertfile` and `Dockerfile`. Select the explicit `-f` file when present. Otherwise select `Shertfile` if it exists, then `Dockerfile` in the build context. The selected file's adjacent `<filename>.dockerignore` takes precedence over the build-context root `.dockerignore`. [Docker build contexts](https://docs.docker.com/build/concepts/context/)
 
 ### Base-image substitution
