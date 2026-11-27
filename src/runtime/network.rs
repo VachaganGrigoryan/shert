@@ -25,7 +25,6 @@ pub enum Network {
     None,
     /// A VNET jail on bridge `shert0` behind pf NAT. An empty `dns` list
     /// uses the host's non-loopback IPv4 nameservers.
-    #[allow(dead_code, reason = "constructed by the --network CLI wiring")]
     Bridge { dns: Vec<Ipv4Addr> },
 }
 

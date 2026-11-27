@@ -1,9 +1,6 @@
 //! Exact base-image mapping rules (ADR-001): a project's `shert-images.toml`
 //! first, then the built-in catalog.
 
-// shortcut: main.rs does not call this module yet; drop once `build` wires it.
-#![allow(dead_code)]
-
 use crate::image;
 use anyhow::{Context, Result, bail, ensure};
 use oci_client::Reference;

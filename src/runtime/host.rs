@@ -35,6 +35,7 @@ mod platform {
     const JEXEC: &str = "/usr/sbin/jexec";
     const JLS: &str = "/usr/sbin/jls";
     const IFCONFIG: &str = "/sbin/ifconfig";
+    const ROUTE: &str = "/sbin/route";
     const PFCTL: &str = "/sbin/pfctl";
     const PATH: &str = "/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin";
 
@@ -408,11 +409,8 @@ mod platform {
             )?;
         }
         checked(command(IFCONFIG).args([bridge, "up"]), Some(lock))?;
-        let route = checked(
-            command("/sbin/route").args(["-n", "get", "-inet", "default"]),
-            None,
-        )
-        .context("--network bridge needs an IPv4 default route for NAT egress")?;
+        let route = checked(command(ROUTE).args(["-n", "get", "-inet", "default"]), None)
+            .context("--network bridge needs an IPv4 default route for NAT egress")?;
         let route = text(route)?;
         let egress =
             network::route_interface(&route).context("the default route has no interface")?;
@@ -474,6 +472,8 @@ mod platform {
         Ok(())
     }
 
+    /// Configure the jail's interfaces with the host's `ifconfig -j` and
+    /// `route -j`, so setup never runs an image binary as root.
     pub(in super::super) fn configure_jail_network(
         jail: &str,
         interface: &str,
@@ -483,19 +483,16 @@ mod platform {
         let address = format!("{address}/16");
         let gateway = network::GATEWAY.to_string();
         for arguments in [
-            ["/sbin/ifconfig", interface, "inet", address.as_str(), "up"],
-            ["/sbin/ifconfig", "lo0", "inet", "127.0.0.1/8", "up"],
+            [interface, "inet", address.as_str(), "up"],
+            ["lo0", "inet", "127.0.0.1/8", "up"],
         ] {
-            checked(command(JEXEC).arg(jail).args(arguments), Some(lock))?;
+            checked(
+                command(IFCONFIG).args(["-j", jail]).args(arguments),
+                Some(lock),
+            )?;
         }
         checked(
-            command(JEXEC).arg(jail).args([
-                "/sbin/route",
-                "-q",
-                "add",
-                "default",
-                gateway.as_str(),
-            ]),
+            command(ROUTE).args(["-j", jail, "-q", "add", "default", gateway.as_str()]),
             Some(lock),
         )?;
         Ok(())

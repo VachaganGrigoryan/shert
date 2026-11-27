@@ -327,6 +327,18 @@ impl std::fmt::Display for MissingImage {
 
 impl std::error::Error for MissingImage {}
 
+/// A remote image index without a manifest for this host's FreeBSD platform.
+#[derive(Debug)]
+pub struct NotFreeBsd(String);
+
+impl std::fmt::Display for NotFreeBsd {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NotFreeBsd {}
+
 pub fn resolve(root: &Path, reference: &str) -> Result<Image> {
     let reference: oci_client::Reference = reference.parse()?;
     let file = match File::open(ref_path(root, &reference)?) {

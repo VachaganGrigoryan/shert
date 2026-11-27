@@ -168,13 +168,16 @@ func parseRecipe(recipe string, buildArgs map[string]string) (instructions.Stage
 	if err != nil {
 		return instructions.Stage{}, "", nil, fmt.Errorf("line %d: FROM: %w", line, err)
 	}
-	if len(match.Unmatched) > 0 {
-		names := make([]string, 0, len(match.Unmatched))
-		for name := range match.Unmatched {
-			names = append(names, name)
+	// Like BuildKit, a declared but unset meta ARG expands to empty; only undeclared names fail.
+	var undeclared []string
+	for name := range match.Unmatched {
+		if !declared[name] {
+			undeclared = append(undeclared, name)
 		}
-		sort.Strings(names)
-		return instructions.Stage{}, "", nil, fmt.Errorf("line %d: FROM uses undeclared or unset build arguments: %s", line, strings.Join(names, ", "))
+	}
+	if len(undeclared) > 0 {
+		sort.Strings(undeclared)
+		return instructions.Stage{}, "", nil, fmt.Errorf("line %d: FROM uses undeclared build arguments: %s", line, strings.Join(undeclared, ", "))
 	}
 	base := match.Result
 	if base == "" {

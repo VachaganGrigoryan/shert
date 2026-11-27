@@ -43,11 +43,11 @@ impl Index {
                 .is_some_and(|p| p.os == "freebsd" && p.architecture == arch)
                 && MANIFESTS.contains(&entry.descriptor.media_type.as_str())
         });
-        let selected = matches.next().with_context(|| {
-            format!(
+        let selected = matches.next().ok_or_else(|| {
+            NotFreeBsd(format!(
                 "{reference} has no freebsd/{arch} image; a Linux base image needs an exact \
                      mapping rule in shert-images.toml at the build context root"
-            )
+            ))
         })?;
         ensure!(
             matches.next().is_none(),

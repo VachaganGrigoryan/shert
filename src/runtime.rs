@@ -71,6 +71,9 @@ struct Record {
     auto_remove: bool,
     jail_pending: bool,
     devfs: Devfs,
+    /// Requested `--network bridge`, for inspect.
+    #[serde(default)]
+    bridge: bool,
     #[serde(default)]
     epair: Epair,
     /// Reserved bridge address; other instances skip it while it is set.
@@ -150,6 +153,7 @@ impl Instance {
             auto_remove: removable,
             jail_pending: false,
             devfs: Devfs::Clear,
+            bridge: matches!(network, Network::Bridge { .. }),
             epair: Epair::Clear,
             address: None,
             dns: None,
@@ -240,7 +244,6 @@ impl Instance {
     /// The build path must call this before diffing the rootfs
     /// (`image::prepare_commit`). Every `execute` already restores it during
     /// cleanup, so this is an idempotent guard; `finish` also restores it.
-    #[allow(dead_code, reason = "called by the --network build wiring")]
     pub fn restore_dns(&self) -> Result<()> {
         self.with_resources(|state, _| {
             ensure!(!state.jail_pending, "instance jail is still active");
@@ -353,6 +356,7 @@ pub fn inspect(root: &Path, id: &str) -> Result<serde_json::Value> {
         "state": state.status,
         "exit_code": state.exit_code,
         "auto_remove": state.auto_remove,
+        "network": if state.bridge { "bridge" } else { "none" },
     }))
 }
 
