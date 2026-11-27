@@ -29,8 +29,8 @@ func invokeRaw(t *testing.T, raw string) response {
 	if err := json.Unmarshal(out.Bytes(), &result); err != nil {
 		t.Fatal(err)
 	}
-	if result.Version != 1 {
-		t.Fatalf("response version = %d, want 1", result.Version)
+	if result.Version != 2 {
+		t.Fatalf("response version = %d, want 2", result.Version)
 	}
 	return result
 }
@@ -45,7 +45,7 @@ RUN ["/bin/echo", "${SOURCE}", "two words", ""]
 CMD echo "$DIR"
 CMD ["/bin/echo", "hello from FreeBSD"]
 `
-	req := request{Version: 1, Operation: "parse", Recipe: recipe}
+	req := request{Version: 2, Operation: "parse", Recipe: recipe}
 	parsed := invoke(t, req)
 	if parsed.Error != "" || parsed.Base != nativeBase || parsed.Instructions != nil {
 		t.Fatalf("unexpected parse response: %+v", parsed)
@@ -74,7 +74,7 @@ CMD ["/bin/echo", "hello from FreeBSD"]
 
 func TestResolveRelativeBaseWorkdir(t *testing.T) {
 	result := invoke(t, request{
-		Version:   1,
+		Version:   2,
 		Operation: "resolve",
 		Recipe:    "FROM " + nativeBase + "\nWORKDIR nested\n",
 		Workdir:   "/base",
@@ -89,7 +89,7 @@ func TestResolveRelativeBaseWorkdir(t *testing.T) {
 
 func TestResolveEmptyCommand(t *testing.T) {
 	result := invoke(t, request{
-		Version:   1,
+		Version:   2,
 		Operation: "resolve",
 		Recipe:    "FROM " + nativeBase + "\nCMD []\n",
 	})
@@ -101,7 +101,7 @@ func TestResolveEmptyCommand(t *testing.T) {
 
 func TestIgnoreNegationWithinExcludedParent(t *testing.T) {
 	result := invoke(t, request{
-		Version:   1,
+		Version:   2,
 		Operation: "ignore",
 		Patterns:  "# comment\n/drop/\n!drop/nested/keep.txt\n*.tmp\n",
 		Paths:     []string{"drop", "drop/nested", "drop/nested/keep.txt", "drop/other.txt", "trash.tmp", "live.txt"},
@@ -118,12 +118,17 @@ func TestUnsupportedRecipes(t *testing.T) {
 		name, recipe, message string
 	}{
 		{"no stage", "# comment\n", "file with no instructions"},
-		{"args", "ARG BASE\n" + from, "line 1: ARG is unsupported"},
+		{"arg after from", from + "ARG LATE=1\n", "line 2: ARG after FROM is unsupported in M2"},
+		{"arg options", "ARG --flag=x BASE\n" + from, "line 1: ARG options"},
+		{"undeclared from variable", "FROM ${MISSING}:15.1\n", "line 1: FROM uses undeclared or unset build arguments: MISSING"},
+		{"unset from variable", "ARG BASE\nFROM $BASE\n", "line 2: FROM uses undeclared or unset build arguments: BASE"},
+		{"blank base", "ARG BASE=\nFROM ${BASE}\n", "line 2: FROM base name (${BASE}) should not be blank"},
+		{"expanded scratch", "ARG BASE=scratch\nFROM $BASE\n", "FROM scratch is unsupported"},
 		{"options", from + "RUN --mount=type=cache,target=/tmp true\n", "line 2: RUN options"},
 		{"copy from", from + "COPY --from=old a /b\n", "line 2: COPY options"},
 		{"heredoc", from + "RUN <<EOF\ntrue\nEOF\n", "line 2: RUN heredocs"},
 		{"platform", "FROM --platform=linux/amd64 alpine\n", "line 1: FROM options"},
-		{"scratch", "FROM scratch\n", "literal native image"},
+		{"scratch", "FROM scratch\n", "line 1: FROM scratch is unsupported in M2"},
 		{"stage alias", "FROM alpine AS stage\n", "FROM aliases"},
 		{"multiple stages", from + from, "exactly one FROM"},
 		{"directive", "# syntax=docker/dockerfile:1\n" + from, "# syntax is unsupported"},
@@ -133,7 +138,7 @@ func TestUnsupportedRecipes(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			result := invoke(t, request{Version: 1, Operation: "parse", Recipe: test.recipe})
+			result := invoke(t, request{Version: 2, Operation: "parse", Recipe: test.recipe})
 			if !strings.Contains(result.Error, test.message) || result.Base != "" || result.Instructions != nil {
 				t.Fatalf("response = %+v, want error containing %q", result, test.message)
 			}
@@ -145,15 +150,59 @@ func TestInvalidRequests(t *testing.T) {
 	tests := []struct {
 		raw, message string
 	}{
-		{`{"version":2,"operation":"parse"}`, "unsupported protocol version 2"},
-		{`{"version":1,"operation":"other"}`, "unsupported operation"},
-		{`{"version":1} {"version":1}`, "exactly one request"},
-		{`{"version":1,`, "decode request"},
-		{`{"version":1,"operation":"ignore","patterns":"["}`, "parse ignore patterns"},
+		{`{"version":1,"operation":"parse"}`, "unsupported protocol version 1"},
+		{`{"version":2,"operation":"other"}`, "unsupported operation"},
+		{`{"version":2} {"version":2}`, "exactly one request"},
+		{`{"version":2,`, "decode request"},
+		{`{"version":2,"operation":"ignore","patterns":"["}`, "parse ignore patterns"},
 	}
 	for _, test := range tests {
 		if result := invokeRaw(t, test.raw); !strings.Contains(result.Error, test.message) {
 			t.Fatalf("request %q = %+v, want error containing %q", test.raw, result, test.message)
 		}
+	}
+}
+
+func TestMetaArgs(t *testing.T) {
+	tests := []struct {
+		name, recipe string
+		buildArgs    map[string]string
+		base         string
+		unused       []string
+	}{
+		{"default", "ARG TAG=15.1\nFROM ghcr.io/freebsd/freebsd-notoolchain:${TAG}\n", nil, nativeBase, nil},
+		{"override wins", "ARG BASE=alpine:3.24.4\nFROM $BASE\n", map[string]string{"BASE": nativeBase}, nativeBase, nil},
+		{"empty override wins", "ARG SUFFIX=-bad\nFROM " + nativeBase + "${SUFFIX}\n", map[string]string{"SUFFIX": ""}, nativeBase, nil},
+		{"override without default", "ARG BASE\nFROM $BASE\n", map[string]string{"BASE": nativeBase}, nativeBase, nil},
+		{"chained defaults", "ARG A=ghcr.io/freebsd/freebsd-notoolchain\nARG B=${A}:15.1\nFROM $B\n", nil, nativeBase, nil},
+		{"chained override", "ARG A=wrong\nARG B=${A}:15.1\nFROM $B\n", map[string]string{"A": "ghcr.io/freebsd/freebsd-notoolchain"}, nativeBase, nil},
+		{"unused build args", "ARG USED=15.1\nFROM ghcr.io/freebsd/freebsd-notoolchain:$USED\n", map[string]string{"USED": "15.1", "ZED": "1", "ALPHA": ""}, nativeBase, []string{"ALPHA", "ZED"}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			for _, operation := range []string{"parse", "resolve"} {
+				result := invoke(t, request{Version: 2, Operation: operation, Recipe: test.recipe, BuildArgs: test.buildArgs})
+				if result.Error != "" || result.Base != test.base || !reflect.DeepEqual(result.Unused, test.unused) {
+					t.Fatalf("%s response = %+v, want base %q unused %v", operation, result, test.base, test.unused)
+				}
+			}
+		})
+	}
+}
+
+func TestMetaArgsAbsentFromResolvedEnv(t *testing.T) {
+	result := invoke(t, request{
+		Version:   2,
+		Operation: "resolve",
+		Recipe:    "ARG META=default\nFROM " + nativeBase + "\nENV SEEN=\"[${META}]\"\nWORKDIR /$META\n",
+		BuildArgs: map[string]string{"META": "override"},
+		Env:       []string{"BASE=1"},
+	})
+	want := []instruction{
+		{Op: "ENV", Line: 3, Args: []string{"SEEN=[]"}},
+		{Op: "WORKDIR", Line: 4, Args: []string{"/"}},
+	}
+	if result.Error != "" || result.Instructions == nil || !reflect.DeepEqual(*result.Instructions, want) {
+		t.Fatalf("unexpected resolve response: %+v, want %#v", result, want)
 	}
 }
