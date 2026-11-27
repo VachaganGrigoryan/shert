@@ -15,7 +15,7 @@ FreeBSD 15.1 on `amd64` and `arm64` is the initial validation target. FreeBSD pr
 ## M2 First Dockerfile compatibility release
 
 - Resolve the exact `alpine:3.24.4` reference to a digest-pinned FreeBSD base for each architecture. Apply project mapping overrides, report each substitution, and record the requested reference, resolved digest, platform, and mapping revision in build metadata. [Engine and image mapping decision](decisions/001-native-engine-and-image-mapping.md)
-- Build the unchanged Alpine Dockerfile from the README on both target architectures. Verify the build jail can reach its configured FreeBSD package source and the runtime jail can reach the HTTPS fixture, including DNS and TLS as needed. Verify native `curl` validates the fixture and the image metadata declares its actual FreeBSD platform.
+- Build the unchanged Alpine Dockerfile from the README on both target architectures. Verify the build jail can reach its configured FreeBSD package source and the runtime jail can reach the HTTPS fixture, including DNS and TLS as needed. Verify native `curl` validates the fixture and the image metadata declares its actual FreeBSD platform. [VNET bridge networking decision](decisions/004-vnet-bridge-networking.md) · [Validation procedure](M2-VALIDATION.md)
 - Exercise short and fully qualified image references, project override precedence, unmapped tags and digests, and unsupported `apk` flags, packages, and version constraints. Confirm a mixed supported and unsupported package request fails without producing a successful build layer.
 
 ## M3 Broader CLI and build coverage

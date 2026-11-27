@@ -43,7 +43,7 @@ shert run --rm hello-shert
 
 ### Build an existing Dockerfile
 
-The first Dockerfile compatibility release will use this unchanged Alpine recipe as a test case.
+The first Dockerfile compatibility release (M2) uses this unchanged Alpine recipe as a test case.
 
 ```dockerfile
 FROM alpine:3.24.4
@@ -52,13 +52,35 @@ CMD ["curl", "--version"]
 ```
 
 ```sh
-shert build -f Dockerfile -t alpine-curl .
+shert build --network bridge -f Dockerfile -t alpine-curl .
 shert run --rm alpine-curl
+shert run --network bridge --rm alpine-curl curl -fsS https://www.freebsd.org/
 ```
 
-Shert will resolve the exact Alpine reference to a FreeBSD image that supplies the tested `apk` commands. The resulting container runs in a FreeBSD jail. Compatibility with other Linux-based Dockerfiles will depend on the mapped image and the behavior required by the recipe. [Native engine and image mapping](docs/decisions/001-native-engine-and-image-mapping.md)
+Shert resolves the exact Alpine reference to a digest-pinned FreeBSD image that supplies the tested `apk` commands, and prints the substitution. The resulting container runs in a FreeBSD jail. The built-in catalog has no published targets yet. Until it does, map the reference in `shert-images.toml` at the build context root to a compatibility image built from [`images/alpine-3.24.4`](images/alpine-3.24.4/README.md). Compatibility with other Linux-based Dockerfiles depends on the mapped image and the behavior required by the recipe. [Native engine and image mapping](docs/decisions/001-native-engine-and-image-mapping.md)
+
+`--build-arg KEY=VALUE` sets an `ARG` declared before `FROM`. `KEY` alone takes the value from the environment.
+
+### Network access
+
+Jails have no network by default. `--network bridge` on `build` or `run` gives the jail a VNET interface on bridge `shert0` (`10.88.0.1/16`) behind pf NAT. `--dns IP` overrides the nameservers copied from the host's `/etc/resolv.conf`. The host needs these settings, which Shert checks but never writes:
+
+```sh
+kldload -n if_bridge if_epair pf      # or kld_list in /etc/rc.conf
+sysctl net.inet.ip.forwarding=1       # or gateway_enable="YES"
+```
+
+Add these lines to `/etc/pf.conf`, then enable pf with `pfctl -e -f /etc/pf.conf` (or `pf_enable="YES"`):
+
+```
+nat-anchor "shert/*"
+anchor "shert/*"
+```
+
+[VNET bridge networking](docs/decisions/004-vnet-bridge-networking.md)
 
 ## Decisions
 
 - [Native engine, build language, and image mapping](docs/decisions/001-native-engine-and-image-mapping.md)
 - [Rust engine and Go build frontend](docs/decisions/003-rust-engine-go-frontend.md)
+- [VNET bridge networking](docs/decisions/004-vnet-bridge-networking.md)
