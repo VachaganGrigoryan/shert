@@ -4,7 +4,7 @@ Shert builds OCI images and runs them in FreeBSD jails through a Docker-style `s
 
 ## Project status
 
-The M1 native preview passed acceptance on FreeBSD 15.1 `amd64` and `arm64`. The CLI and engine are in Rust. The Dockerfile frontend and release validation are in Go. The [roadmap](docs/ROADMAP.md) describes upcoming milestones. The [compatibility matrix](docs/COMPATIBILITY.md) tracks verified commands, files, and features.
+The M1 native preview and M2 Dockerfile compatibility gates passed on FreeBSD 15.1 `amd64` and `arm64`. The CLI and engine are in Rust. The Dockerfile frontend and release validation are in Go. [Roadmap](docs/ROADMAP.md) · [Compatibility matrix](docs/COMPATIBILITY.md) · [M2 verification record](docs/M2-VALIDATION.md#verification-record)
 
 ## Build and validate the preview
 
@@ -84,3 +84,7 @@ anchor "shert/*"
 - [Native engine, build language, and image mapping](docs/decisions/001-native-engine-and-image-mapping.md)
 - [Rust engine and Go build frontend](docs/decisions/003-rust-engine-go-frontend.md)
 - [VNET bridge networking](docs/decisions/004-vnet-bridge-networking.md)
+
+## License
+
+Shert is licensed under the [Apache License 2.0](LICENSE).
