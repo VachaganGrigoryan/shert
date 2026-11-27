@@ -286,7 +286,8 @@ mod platform {
             value
                 .iter()
                 .take_while(|&&c| c != 0)
-                .map(|&c| c as u8)
+                // c_char is i8 on amd64 and u8 on arm64.
+                .map(|&c| u8::from_ne_bytes(c.to_ne_bytes()))
                 .collect()
         }
         // SAFETY: NULL with size zero is the getfsstat sizing query.
