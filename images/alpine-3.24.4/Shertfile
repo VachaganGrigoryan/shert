@@ -1,0 +1,7 @@
+FROM ghcr.io/freebsd/freebsd-notoolchain:15.1
+# The base image ships only the /usr/sbin/pkg bootstrap stub. Install pkg itself, then drop the
+# scratch download dir, repository catalogs and package cache so the layer holds only pkg.
+RUN scratch=$(mktemp -d) && env ASSUME_ALWAYS_YES=yes TMPDIR="$scratch" PKG_CACHEDIR="$scratch" pkg bootstrap -y -r FreeBSD-ports && rm -rf "$scratch" /var/db/pkg/repos /var/cache/pkg/*
+# COPY keeps the context file's mode (0755) and creates missing parent directories.
+COPY apk /usr/local/bin/apk
+CMD ["/bin/sh"]
