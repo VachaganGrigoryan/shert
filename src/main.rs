@@ -1,19 +1,20 @@
+mod build;
 mod context;
 mod image;
 mod mapping;
 mod runtime;
 
+#[cfg(test)]
 use std::collections::BTreeMap;
-use std::ffi::OsString;
-use std::io::Write;
+use std::fs::File;
+use std::io::{self, Read};
 use std::net::Ipv4Addr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, Stdio};
+use std::process::ExitCode;
 
-use anyhow::{Context, Result, bail, ensure};
-use clap::{Args, Parser, Subcommand, ValueEnum};
-use serde::{Deserialize, Serialize};
+use anyhow::{Context, Result, ensure};
+use clap::{Args, Parser, Subcommand};
 
 #[derive(Parser)]
 #[command(about = "Build OCI images and run them in FreeBSD jails")]
@@ -33,6 +34,37 @@ enum Action {
     Push {
         reference: String,
     },
+    Images,
+    Tag {
+        source: String,
+        target: String,
+    },
+    Rmi {
+        reference: String,
+    },
+    Save {
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        reference: String,
+    },
+    Load {
+        #[arg(short, long)]
+        input: Option<PathBuf>,
+    },
+    Login {
+        #[arg(short, long)]
+        username: String,
+        #[arg(long, required = true)]
+        password_stdin: bool,
+        registry: String,
+    },
+    Logout {
+        registry: String,
+    },
+    Manifest {
+        #[command(subcommand)]
+        action: ManifestAction,
+    },
     Build {
         #[arg(short = 'f')]
         file: Option<PathBuf>,
@@ -43,17 +75,66 @@ enum Action {
         build_args: Vec<String>,
         #[command(flatten)]
         network: NetworkArgs,
+        #[arg(long)]
+        target: Option<String>,
+        #[arg(long)]
+        platform: Option<String>,
+        #[arg(long)]
+        no_cache: bool,
+        #[arg(long = "build-context", value_name = "NAME=PATH")]
+        named_contexts: Vec<String>,
         context: PathBuf,
     },
-    Run {
-        #[arg(long)]
-        rm: bool,
-        #[command(flatten)]
-        network: NetworkArgs,
-        image: String,
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+    Run(ContainerArgs),
+    Create(ContainerArgs),
+    Start {
+        #[arg(short, long)]
+        attach: bool,
+        id: String,
+    },
+    Restart {
+        id: String,
+    },
+    Kill {
+        #[arg(short, long, default_value = "KILL")]
+        signal: String,
+        id: String,
+    },
+    Ps {
+        #[arg(short, long)]
+        all: bool,
+        #[arg(short, long)]
+        filter: Vec<String>,
+    },
+    Exec {
+        #[arg(short, long)]
+        interactive: bool,
+        #[arg(short, long)]
+        tty: bool,
+        id: String,
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,
     },
+    Attach {
+        id: String,
+    },
+    Wait {
+        id: String,
+    },
+    Volume {
+        #[command(subcommand)]
+        action: ResourceAction,
+    },
+    Network {
+        #[command(subcommand)]
+        action: NetworkAction,
+    },
+    #[command(name = "__supervise", hide = true)]
+    Supervise {
+        id: String,
+    },
+    #[command(name = "__jail-launch", hide = true)]
+    JailLaunch,
     Inspect {
         id: String,
     },
@@ -68,359 +149,214 @@ enum Action {
     },
 }
 
-#[derive(Clone, Copy, ValueEnum)]
-enum NetworkMode {
-    None,
-    Bridge,
+#[derive(Subcommand)]
+enum ManifestAction {
+    Create {
+        destination: String,
+        #[arg(required = true)]
+        sources: Vec<String>,
+    },
+    Inspect {
+        reference: String,
+    },
+    Push {
+        destination: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum ResourceAction {
+    Create { name: String },
+    Ls,
+    Inspect { name: String },
+    Rm { name: String },
+}
+
+#[derive(Subcommand)]
+enum NetworkAction {
+    Create {
+        #[arg(long)]
+        subnet: String,
+        #[arg(long)]
+        ipv6_subnet: Option<String>,
+        name: String,
+    },
+    Ls,
+    Inspect {
+        name: String,
+    },
+    Rm {
+        name: String,
+    },
 }
 
 #[derive(Args)]
 struct NetworkArgs {
-    #[arg(long, value_enum, default_value = "none")]
-    network: NetworkMode,
-    /// Nameserver for --network bridge (repeatable).
+    #[arg(long, default_value = "none")]
+    network: String,
+    /// Upstream nameserver for --network bridge (repeatable).
     #[arg(long, value_name = "IP")]
     dns: Vec<Ipv4Addr>,
 }
 
 impl NetworkArgs {
-    fn into_network(self) -> Result<runtime::Network> {
-        match self.network {
-            NetworkMode::None => {
-                ensure!(self.dns.is_empty(), "--dns requires --network bridge");
-                Ok(runtime::Network::None)
-            }
-            NetworkMode::Bridge => Ok(runtime::Network::Bridge { dns: self.dns }),
-        }
+    fn into_network(self, ports: Vec<String>) -> Result<runtime::Network> {
+        runtime::network_selection(self.network, self.dns, ports)
     }
 }
 
-/// Docker semantics: `KEY=VALUE`, or `KEY` alone takes the caller's
-/// environment value and is skipped when unset. A later value wins.
-fn build_args(
-    args: &[String],
-    lookup: impl Fn(&str) -> Option<OsString>,
-) -> Result<BTreeMap<String, String>> {
-    let mut values = BTreeMap::new();
-    for arg in args {
-        let (key, value) = match arg.split_once('=') {
-            Some((key, value)) => (key, Some(OsString::from(value))),
-            None => (arg.as_str(), lookup(arg)),
-        };
-        ensure!(!key.is_empty(), "--build-arg needs a nonempty KEY: {arg:?}");
-        let Some(value) = value else { continue };
-        let value = value.into_string().map_err(|_| {
-            anyhow::anyhow!("environment value of build argument {key} is not UTF-8")
-        })?;
-        values.insert(key.to_owned(), value);
+#[derive(Args)]
+struct ContainerArgs {
+    #[arg(long)]
+    rm: bool,
+    #[arg(short, long)]
+    detach: bool,
+    #[arg(short, long)]
+    interactive: bool,
+    #[arg(short, long)]
+    tty: bool,
+    #[arg(long)]
+    name: Option<String>,
+    #[arg(short, long)]
+    env: Vec<String>,
+    #[arg(long)]
+    env_file: Vec<PathBuf>,
+    #[arg(short, long)]
+    workdir: Option<String>,
+    #[arg(short, long)]
+    user: Option<String>,
+    #[arg(long)]
+    entrypoint: Option<String>,
+    #[arg(long = "mount")]
+    mounts: Vec<String>,
+    #[arg(short = 'v', long = "volume")]
+    volumes: Vec<String>,
+    #[arg(short, long)]
+    publish: Vec<String>,
+    #[command(flatten)]
+    network: NetworkArgs,
+    image: String,
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+    command: Vec<String>,
+}
+
+fn container_env(env: Vec<String>, files: &[PathBuf], overrides: &[String]) -> Result<Vec<String>> {
+    let mut values = std::collections::BTreeMap::new();
+    for entry in env {
+        let (name, value) = entry.split_once('=').context("invalid image environment")?;
+        values.insert(name.to_owned(), value.to_owned());
     }
-    Ok(values)
-}
-
-#[derive(Serialize)]
-struct Request<'a> {
-    version: u32,
-    operation: &'a str,
-    recipe: &'a str,
-    env: &'a [String],
-    workdir: &'a str,
-    patterns: &'a str,
-    paths: &'a [String],
-    build_args: &'a BTreeMap<String, String>,
-}
-
-#[derive(Deserialize)]
-struct Response {
-    version: u32,
-    #[serde(default)]
-    base: String,
-    #[serde(default)]
-    instructions: Vec<Instruction>,
-    #[serde(default)]
-    included: Vec<String>,
-    #[serde(default)]
-    unused_build_args: Vec<String>,
-    #[serde(default)]
-    error: String,
-}
-
-#[derive(Deserialize)]
-struct Instruction {
-    op: String,
-    line: usize,
-    #[serde(default)]
-    args: Vec<String>,
-    #[serde(default)]
-    shell: bool,
-}
-
-fn frontend(request: Request<'_>) -> Result<Response> {
-    let helper = std::env::current_exe()?.with_file_name("shert-dockerfile");
-    let mut child = Command::new(&helper)
-        .env_clear()
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .with_context(|| format!("launch installed helper {}", helper.display()))?;
-    let input = serde_json::to_vec(&request)?;
-    let write = child
-        .stdin
-        .take()
-        .context("parser stdin unavailable")?
-        .write_all(&input);
-    let output = child.wait_with_output()?;
-    write.context("send request to Dockerfile helper")?;
-    ensure!(
-        output.status.success(),
-        "Dockerfile helper exited with {}",
-        output.status
-    );
-    let response: Response =
-        serde_json::from_slice(&output.stdout).context("decode Dockerfile helper response")?;
-    ensure!(
-        response.version == 2,
-        "incompatible Dockerfile helper protocol"
-    );
-    ensure!(response.error.is_empty(), "{}", response.error);
-    Ok(response)
-}
-
-fn shell_args(mut args: Vec<String>, shell: bool) -> Vec<String> {
-    if shell {
-        let mut argv = vec!["/bin/sh".to_string(), "-c".to_string()];
-        argv.append(&mut args);
-        argv
-    } else {
-        args
-    }
-}
-
-/// The local base image, pulled when absent.
-fn base_image(root: &Path, reference: &str) -> Result<image::Image> {
-    match image::resolve(root, reference) {
-        Err(error) if error.downcast_ref::<image::MissingImage>().is_some() => {
-            image::pull(root, reference).with_context(|| format!("pull base image {reference}"))?;
-            image::resolve(root, reference)
-        }
-        other => other,
-    }
-}
-
-fn build(
-    root: &Path,
-    context: &Path,
-    file: Option<&Path>,
-    tag: &str,
-    build_args: &BTreeMap<String, String>,
-    network: runtime::Network,
-) -> Result<String> {
-    let context = context.canonicalize().context("resolve build context")?;
-    ensure!(context.is_dir(), "build context is not a directory");
-    let recipe_path = context::recipe(&context, file)?;
-    let recipe = std::fs::read_to_string(&recipe_path)
-        .with_context(|| format!("read {}", recipe_path.display()))?;
-    let request = |operation| Request {
-        version: 2,
-        operation,
-        recipe: &recipe,
-        env: &[],
-        workdir: "",
-        patterns: "",
-        paths: &[],
-        build_args,
-    };
-    let parsed = frontend(request("parse")).with_context(|| recipe_path.display().to_string())?;
-    ensure!(
-        !parsed.base.is_empty(),
-        "Dockerfile helper returned no base image"
-    );
-    if !parsed.unused_build_args.is_empty() {
-        eprintln!(
-            "warning: build argument(s) {} were not consumed",
-            parsed.unused_build_args.join(", ")
-        );
-    }
-    let mut annotations = BTreeMap::new();
-    let base = match mapping::resolve(&context, &parsed.base)? {
-        Some(mapped) => {
-            eprintln!(
-                "mapped {} -> {} ({})",
-                mapped.requested, mapped.target, mapped.platform
-            );
-            let base = base_image(root, &mapped.target)?;
-            for (key, value) in [
-                ("requested", mapped.requested),
-                ("resolved", mapped.target),
-                ("platform", mapped.platform),
-                ("revision", mapped.revision),
-            ] {
-                annotations.insert(format!("dev.shert.mapping.{key}"), value);
-            }
-            base
-        }
-        None => match base_image(root, &parsed.base) {
-            Err(error) if error.downcast_ref::<image::NotFreeBsd>().is_some() => {
-                let mapped = mapping::mapped_references(&context)?;
-                let mapped = if mapped.is_empty() {
-                    "none".to_owned()
-                } else {
-                    mapped.join(", ")
-                };
-                return Err(error.context(format!(
-                    "no mapping rule matches {}; mapped references: {mapped}",
-                    parsed.base
-                )));
-            }
-            other => other?,
-        },
-    };
-    let mut config = base.config.clone();
-    if config.workdir.is_empty() {
-        config.workdir = "/".into();
-    }
-    if !config.env.iter().any(|value| value.starts_with("PATH=")) {
-        config
-            .env
-            .push("PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin".into());
-    }
-    let plan = frontend(Request {
-        env: &config.env,
-        workdir: &config.workdir,
-        ..request("resolve")
-    })
-    .with_context(|| recipe_path.display().to_string())?;
-    let included = if plan.instructions.iter().any(|step| step.op == "COPY") {
-        let patterns = context::ignore_rules(&context, &recipe_path)?;
-        let paths = context::paths(&context)?;
-        frontend(Request {
-            recipe: "",
-            patterns: &patterns,
-            paths: &paths,
-            ..request("ignore")
-        })?
-        .included
-    } else {
-        Vec::new()
-    };
-    let instance = runtime::Instance::new(root, true, runtime::Kind::Build, network)?;
-    let result = (|| {
-        // Both materializations are private. A RUN can never mutate the image store.
-        let before = instance.rootfs.with_file_name("before");
-        std::fs::create_dir(&before)?;
-        image::unpack(root, &base, &before)?;
-        image::unpack(root, &base, &instance.rootfs)?;
-        for step in plan.instructions {
-            let outcome = match step.op.as_str() {
-                "ENV" => {
-                    for value in step.args {
-                        let (key, _) = value
-                            .split_once('=')
-                            .context("parser returned invalid ENV")?;
-                        config
-                            .env
-                            .retain(|old| old.split_once('=').is_none_or(|(name, _)| name != key));
-                        config.env.push(value);
-                    }
-                    Ok(())
-                }
-                "WORKDIR" => {
-                    let first = step
-                        .args
-                        .first()
-                        .context("Dockerfile helper returned no WORKDIR")?;
-                    context::workdir(&instance.rootfs, first)?;
-                    config.workdir = first.clone();
-                    Ok(())
-                }
-                "COPY" => context::copy(
-                    &context,
-                    &instance.rootfs,
-                    &included,
-                    &config.workdir,
-                    &step.args,
-                ),
-                "RUN" => {
-                    let args = shell_args(step.args, step.shell);
-                    let status = instance.execute(&args, &config.env, &config.workdir)?;
-                    if status == 0 {
-                        Ok(())
-                    } else {
-                        Err(anyhow::anyhow!("RUN exited with status {status}"))
-                    }
-                }
-                "CMD" => {
-                    config.cmd = shell_args(step.args, step.shell);
-                    Ok(())
-                }
-                _ => bail!("Dockerfile helper returned unknown instruction {}", step.op),
-            };
-            outcome
-                .with_context(|| format!("{}:{} {}", recipe_path.display(), step.line, step.op))?;
-        }
-        // The injected resolv.conf must never reach the layer diff.
-        instance.restore_dns()?;
-        image::prepare_commit(
-            root,
-            tag,
-            &base,
-            &before,
-            &instance.rootfs,
-            config,
-            annotations,
-        )
-    })();
-    finish(result, instance.finish(None))?.publish(root)
-}
-
-fn finish<T>(result: Result<T>, cleanup: Result<()>) -> Result<T> {
-    match (result, cleanup) {
-        (Ok(value), Ok(())) => Ok(value),
-        (Err(error), Ok(())) | (Ok(_), Err(error)) => Err(error),
-        (Err(error), Err(cleanup)) => {
-            Err(error.context(format!("cleanup also failed: {cleanup:#}")))
-        }
-    }
-}
-
-fn run(
-    root: &Path,
-    reference: &str,
-    override_cmd: &[String],
-    auto_remove: bool,
-    network: runtime::Network,
-) -> Result<i32> {
-    let image = image::resolve(root, reference)?;
-    let instance = runtime::Instance::new(root, auto_remove, runtime::Kind::Container, network)?;
-    eprintln!("container_id={}", instance.id);
-    let result = (|| {
-        image::unpack(root, &image, &instance.rootfs)?;
-        let mut argv = image.config.entrypoint.clone();
-        argv.extend(
-            if override_cmd.is_empty() {
-                &image.config.cmd
-            } else {
-                override_cmd
-            }
-            .iter()
-            .cloned(),
-        );
+    let mut insert = |entry: &str| -> Result<()> {
+        let (name, value) = entry.split_once('=').unwrap_or((entry, ""));
         ensure!(
-            !argv.is_empty() && !argv[0].is_empty(),
-            "image has no command"
+            !name.is_empty() && !name.contains(['\0', '\r', '\n']),
+            "invalid environment name"
         );
-        let mut env = image.config.env.clone();
-        if !env.iter().any(|value| value.starts_with("PATH=")) {
-            env.push("PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin".into());
-        }
-        let workdir = if image.config.workdir.is_empty() {
-            "/"
+        if entry.contains('=') {
+            values.insert(name.to_owned(), value.to_owned());
+        } else if let Ok(value) = std::env::var(name) {
+            values.insert(name.to_owned(), value);
         } else {
-            &image.config.workdir
-        };
-        instance.execute(&argv, &env, workdir)
-    })();
-    let status = result.as_ref().ok().copied();
-    finish(result, instance.finish(status))
+            values.remove(name);
+        }
+        Ok(())
+    };
+    for file in files {
+        for line in std::fs::read_to_string(file)?.lines() {
+            let line = line.trim_start();
+            if !line.is_empty() && !line.starts_with('#') {
+                insert(line)?;
+            }
+        }
+    }
+    for entry in overrides {
+        insert(entry)?;
+    }
+    Ok(values
+        .into_iter()
+        .map(|(name, value)| format!("{name}={value}"))
+        .collect())
+}
+
+fn container_options(
+    root: &Path,
+    args: ContainerArgs,
+) -> Result<(runtime::Network, runtime::Launch, image::Image)> {
+    let network = args.network.into_network(args.publish)?;
+    let image = image::resolve(root, &args.image)?;
+    let config = &image.config;
+    let mut command = match args.entrypoint {
+        Some(ref entrypoint) if entrypoint.is_empty() => Vec::new(),
+        Some(ref entrypoint) => vec![entrypoint.clone()],
+        None => config.entrypoint.clone(),
+    };
+    if !args.command.is_empty() {
+        command.extend(args.command);
+    } else if args.entrypoint.is_none() {
+        command.extend(config.cmd.iter().cloned());
+    }
+    let mounts = args
+        .mounts
+        .iter()
+        .map(|value| runtime::MountSpec::parse_mount(value))
+        .chain(
+            args.volumes
+                .iter()
+                .map(|value| runtime::MountSpec::parse_volume(value)),
+        )
+        .collect::<Result<Vec<_>>>()?;
+    let launch = runtime::Launch {
+        name: args.name,
+        image: image.digest.clone(),
+        command,
+        env: container_env(config.env.clone(), &args.env_file, &args.env)?,
+        workdir: args.workdir.unwrap_or_else(|| {
+            if config.workdir.is_empty() {
+                "/".into()
+            } else {
+                config.workdir.clone()
+            }
+        }),
+        user: args.user.unwrap_or_else(|| config.user.clone()),
+        interactive: args.interactive,
+        tty: args.tty,
+        mounts,
+    };
+    Ok((network, launch, image))
+}
+
+fn create(root: &Path, args: ContainerArgs) -> Result<String> {
+    let auto_remove = args.rm;
+    let (network, launch, image) = container_options(root, args)?;
+    runtime::create(root, auto_remove, network, launch, |path| {
+        image::unpack(root, &image, path)
+    })
+}
+
+fn signal(value: &str) -> Result<i32> {
+    let name = value.to_ascii_uppercase();
+    let name = name.strip_prefix("SIG").unwrap_or(&name);
+    Ok(match name {
+        "HUP" => libc::SIGHUP,
+        "INT" => libc::SIGINT,
+        "QUIT" => libc::SIGQUIT,
+        "KILL" => libc::SIGKILL,
+        "TERM" => libc::SIGTERM,
+        "USR1" => libc::SIGUSR1,
+        "USR2" => libc::SIGUSR2,
+        "STOP" => libc::SIGSTOP,
+        "CONT" => libc::SIGCONT,
+        _ => {
+            let number: i32 = name.parse().context("unsupported signal")?;
+            ensure!((1..=31).contains(&number), "unsupported signal {number}");
+            number
+        }
+    })
+}
+
+fn show(value: &serde_json::Value) -> Result<()> {
+    println!("{}", serde_json::to_string_pretty(value)?);
+    Ok(())
 }
 
 fn execute(cli: Cli) -> Result<i32> {
@@ -428,10 +364,10 @@ fn execute(cli: Cli) -> Result<i32> {
         println!("shert {}", env!("CARGO_PKG_VERSION"));
         return Ok(0);
     }
-    ensure!(
-        cfg!(target_os = "freebsd"),
-        "Shert M1 requires FreeBSD 15.1"
-    );
+    ensure!(cfg!(target_os = "freebsd"), "Shert requires FreeBSD 15.1");
+    if matches!(cli.command, Action::JailLaunch) {
+        return runtime::jail_launch();
+    }
     ensure!(
         rustix::process::geteuid().is_root(),
         "this command requires root"
@@ -444,31 +380,182 @@ fn execute(cli: Cli) -> Result<i32> {
         meta.uid() == 0 && meta.permissions().mode() & 0o022 == 0,
         "Shert store must belong to root and exclude group/other writes"
     );
+    if let Action::Supervise { ref id } = cli.command {
+        return runtime::supervise(&root, id);
+    }
     runtime::recover(&root)?;
     match cli.command {
         Action::Version => unreachable!(),
         Action::Pull { reference } => println!("{}", image::pull(&root, &reference)?),
         Action::Push { reference } => println!("{}", image::push(&root, &reference)?),
+        Action::Images => {
+            println!("REFERENCE\tDIGEST");
+            for (reference, digest) in image::list(&root)? {
+                println!("{reference}\t{digest}");
+            }
+        }
+        Action::Tag { source, target } => image::tag(&root, &source, &target)?,
+        Action::Rmi { reference } => image::remove(&root, &reference)?,
+        Action::Save { output, reference } => match output {
+            Some(path) => {
+                let parent = path
+                    .parent()
+                    .filter(|parent| !parent.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."));
+                let mut archive = tempfile::NamedTempFile::new_in(parent)?;
+                image::save(&root, &reference, archive.as_file_mut())?;
+                archive.as_file().sync_all()?;
+                archive.persist(path)?;
+            }
+            None => image::save(&root, &reference, io::stdout().lock())?,
+        },
+        Action::Load { input } => {
+            let reference = match input {
+                Some(path) => image::load(&root, File::open(path)?)?,
+                None => image::load(&root, io::stdin().lock())?,
+            };
+            println!("{reference}");
+        }
+        Action::Login {
+            registry,
+            username,
+            password_stdin: _,
+        } => {
+            let mut password = String::new();
+            io::stdin().take(65537).read_to_string(&mut password)?;
+            ensure!(password.len() <= 65536, "registry password exceeds 64 KiB");
+            image::login(
+                &root,
+                &registry,
+                &username,
+                password.trim_end_matches(['\r', '\n']),
+            )?;
+        }
+        Action::Logout { registry } => image::logout(&root, &registry)?,
+        Action::Manifest { action } => match action {
+            ManifestAction::Create {
+                destination,
+                sources,
+            } => println!("{}", image::manifest_create(&root, &destination, &sources)?),
+            ManifestAction::Inspect { reference } => {
+                println!("{}", image::manifest_inspect(&root, &reference)?)
+            }
+            ManifestAction::Push { destination } => {
+                println!("{}", image::manifest_push(&root, &destination)?)
+            }
+        },
         Action::Build {
             context,
             file,
             tag,
             build_args: args,
             network,
+            target,
+            platform,
+            no_cache,
+            named_contexts,
         } => {
-            let args = build_args(&args, |key| std::env::var_os(key))?;
-            let network = network.into_network()?;
+            let arguments = build::build_args(&args, |key| std::env::var_os(key))?;
+            let network = network.into_network(Vec::new())?;
             println!(
                 "{}",
-                build(&root, &context, file.as_deref(), &tag, &args, network)?
+                build::build(
+                    &root,
+                    build::Options {
+                        file: file.as_deref(),
+                        tag: &tag,
+                        context: &context,
+                        arguments,
+                        network,
+                        target: target.as_deref(),
+                        platform: platform.as_deref(),
+                        no_cache,
+                        named_contexts
+                    }
+                )?
             )
         }
-        Action::Run {
-            image,
+        Action::Run(args) => {
+            let (detach, auto_remove) = (args.detach, args.rm);
+            let (network, launch, image) = container_options(&root, args)?;
+            let prepared: runtime::PreparedContainer =
+                runtime::prepare_run(&root, auto_remove, network, launch, |path| {
+                    image::unpack(&root, &image, path)
+                })?;
+            let id = prepared.id().to_owned();
+            if !detach {
+                eprintln!("container_id={id}");
+                return prepared.start(true);
+            }
+            let code = prepared.start(false)?;
+            if code != 0 {
+                return Ok(code);
+            }
+            println!("{id}");
+        }
+        Action::Create(args) => {
+            ensure!(
+                !args.detach && !args.rm,
+                "create does not accept --detach or --rm"
+            );
+            println!("{}", create(&root, args)?);
+        }
+        Action::Start { id, attach } => {
+            if attach {
+                return runtime::start(&root, &id, true);
+            }
+            let state = runtime::inspect(&root, &id)?;
+            let resolved = state["id"].as_str().context("missing container ID")?;
+            let code = runtime::start(&root, &id, false)?;
+            if code != 0 {
+                return Ok(code);
+            }
+            println!("{resolved}");
+        }
+        Action::Restart { id } => return runtime::restart(&root, &id),
+        Action::Kill { id, signal: value } => runtime::kill(&root, &id, signal(&value)?)?,
+        Action::Attach { id } => return runtime::attach(&root, &id),
+        Action::Wait { id } => println!("{}", runtime::wait(&root, &id)?),
+        Action::Exec {
+            id,
             command,
-            rm,
-            network,
-        } => return run(&root, &image, &command, rm, network.into_network()?),
+            interactive,
+            tty,
+        } => return runtime::exec(&root, &id, &command, interactive, tty),
+        Action::Ps { all, filter } => {
+            let (mut name, mut status) = (None, None);
+            for item in &filter {
+                match item.split_once('=') {
+                    Some(("name", value)) => name = Some(value),
+                    Some(("status", value)) => status = Some(value),
+                    _ => anyhow::bail!("unsupported filter {item:?}"),
+                }
+            }
+            show(&runtime::ps(&root, all, name, status)?)?;
+        }
+        Action::Volume { action } => match action {
+            ResourceAction::Create { name } => {
+                runtime::volume_create(&root, &name)?;
+                println!("{name}");
+            }
+            ResourceAction::Ls => show(&runtime::volume_ls(&root)?)?,
+            ResourceAction::Inspect { name } => show(&runtime::volume_inspect(&root, &name)?)?,
+            ResourceAction::Rm { name } => runtime::volume_rm(&root, &name)?,
+        },
+        Action::Network { action } => match action {
+            NetworkAction::Create {
+                subnet,
+                ipv6_subnet,
+                name,
+            } => {
+                runtime::network_create(&root, &name, &subnet, ipv6_subnet.as_deref())?;
+                println!("{name}");
+            }
+            NetworkAction::Ls => show(&runtime::network_ls(&root)?)?,
+            NetworkAction::Inspect { name } => show(&runtime::network_inspect(&root, &name)?)?,
+            NetworkAction::Rm { name } => runtime::network_rm(&root, &name)?,
+        },
+        Action::Supervise { .. } | Action::JailLaunch => unreachable!(),
         Action::Inspect { id } => println!(
             "{}",
             serde_json::to_string_pretty(&runtime::inspect(&root, &id)?)?
@@ -497,7 +584,7 @@ mod tests {
     #[test]
     fn build_args_follow_docker_rules() -> Result<()> {
         let args = ["A=1", "B", "C", "A=2", "E="].map(String::from);
-        let values = build_args(&args, |key| (key == "B").then(|| "from-env".into()))?;
+        let values = build::build_args(&args, |key| (key == "B").then(|| "from-env".into()))?;
         assert_eq!(
             values,
             BTreeMap::from([
@@ -506,8 +593,8 @@ mod tests {
                 ("E".into(), String::new()),
             ])
         );
-        assert!(build_args(&["=1".into()], |_| None).is_err());
-        assert!(build_args(&[String::new()], |_| None).is_err());
+        assert!(build::build_args(&["=1".into()], |_| None).is_err());
+        assert!(build::build_args(&[String::new()], |_| None).is_err());
         Ok(())
     }
 
@@ -516,10 +603,10 @@ mod tests {
         let parse = |args: &[&str]| {
             let cli = Cli::try_parse_from([&["shert", "run"], args, &["image"]].concat())
                 .expect("valid arguments");
-            let Action::Run { network, .. } = cli.command else {
+            let Action::Run(args) = cli.command else {
                 unreachable!()
             };
-            network.into_network()
+            args.network.into_network(args.publish)
         };
         assert_eq!(parse(&[]).ok(), Some(runtime::Network::None));
         assert!(parse(&["--dns", "1.1.1.1"]).is_err());

@@ -1,14 +1,13 @@
-use super::Kind;
 use anyhow::Result;
 use std::{
     fs::File,
     net::Ipv4Addr,
     path::{Path, PathBuf},
-    process::Child,
 };
 
 pub(super) struct Mount {
     pub path: PathBuf,
+    pub source: PathBuf,
     pub kind: String,
     pub fsid: [i32; 2],
 }
@@ -39,7 +38,6 @@ mod platform {
     };
 
     const JAIL: &str = "/usr/sbin/jail";
-    const JEXEC: &str = "/usr/sbin/jexec";
     const JLS: &str = "/usr/sbin/jls";
     const IFCONFIG: &str = "/sbin/ifconfig";
     const ROUTE: &str = "/sbin/route";
@@ -245,42 +243,60 @@ mod platform {
         Ok(())
     }
 
-    pub(in super::super) fn execute(
-        name: &str,
-        payload: &[String],
-        env: &[String],
-        workdir: &str,
-        kind: Kind,
-    ) -> Result<Child> {
-        let mut launch = command(JEXEC);
-        launch
-            .args(["-d", workdir, name, "/usr/bin/env", "-i", "--"])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .stdin(if kind == Kind::Build {
-                Stdio::null()
+    pub(in super::super) fn mount_volume(
+        source: Option<&Path>,
+        path: &Path,
+        read_only: bool,
+        size: Option<u64>,
+        lock: &File,
+    ) -> Result<()> {
+        let mut mount = command("/sbin/mount");
+        if let Some(source) = source {
+            mount.args(["-t", "nullfs", "-o"]);
+            mount.arg(if read_only {
+                "ro,nosuid,nounixbypass"
             } else {
-                Stdio::inherit()
+                "nosuid,nounixbypass"
             });
-        if !env.iter().any(|entry| entry.starts_with("PATH=")) {
-            launch.arg(format!("PATH={PATH}"));
+            mount.arg(source);
+        } else {
+            mount.args(["-t", "tmpfs", "-o"]);
+            mount.arg(match size {
+                Some(bytes) => format!("nosuid,size={bytes}"),
+                None => "nosuid".into(),
+            });
+            mount.arg("tmpfs");
         }
-        for entry in env {
-            ensure!(
-                entry
-                    .split_once('=')
-                    .is_some_and(|(key, _)| !key.is_empty()),
-                "invalid image environment entry"
-            );
-            launch.arg(entry);
-        }
-        // env treats any word with '=' as an assignment. A fixed script
-        // passes such executable names through the command boundary unchanged.
-        if payload[0].contains('=') {
-            launch.args(["/bin/sh", "-c", "exec -- \"$@\"", "sh"]);
-        }
-        launch.args(payload);
-        launch.spawn().context("start jailed workload")
+        checked(mount.arg(path), Some(lock))?;
+        Ok(())
+    }
+
+    pub(in super::super) fn jail_id(name: &str, root: &Path, token: &str) -> Result<i32> {
+        let data = checked(
+            command(JLS).args([
+                "--libxo=json",
+                "-j",
+                name,
+                "name",
+                "path",
+                "meta.shert_token",
+                "dying",
+                "jid",
+            ]),
+            None,
+        )?;
+        ensure!(
+            parse_jails(name, root, token, &data)? == Some(JailState::Active),
+            "owned jail {name} is not active"
+        );
+        let jails = jail_table(&data)?;
+        jails
+            .first()
+            .and_then(|jail| jail.get("jid"))
+            .and_then(serde_json::Value::as_str)
+            .and_then(|id| id.parse().ok())
+            .filter(|id| *id > 0)
+            .context("invalid jail ID")
     }
 
     pub(in super::super) fn clear_flags(path: &Path) -> Result<()> {
@@ -340,6 +356,7 @@ mod platform {
                     mounts.push(Mount {
                         path: mount_path.to_owned(),
                         kind: String::from_utf8(c_string(&record.f_fstypename))?,
+                        source: PathBuf::from(OsStr::from_bytes(&c_string(&record.f_mntfromname))),
                         fsid,
                     });
                 }
@@ -668,13 +685,17 @@ mod platform {
         bail!("jail cleanup requires FreeBSD 15.1")
     }
 
-    pub(in super::super) fn execute(
-        _: &str,
-        _: &[String],
-        _: &[String],
-        _: &str,
-        _: Kind,
-    ) -> Result<Child> {
+    pub(in super::super) fn mount_volume(
+        _: Option<&Path>,
+        _: &Path,
+        _: bool,
+        _: Option<u64>,
+        _: &File,
+    ) -> Result<()> {
+        bail!("jail mounting requires FreeBSD 15.1")
+    }
+
+    pub(in super::super) fn jail_id(_: &str, _: &Path, _: &str) -> Result<i32> {
         bail!("jail execution requires FreeBSD 15.1")
     }
 

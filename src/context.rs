@@ -9,7 +9,11 @@ use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
 use glob::{MatchOptions, Pattern};
-use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, open, openat, readlinkat, statat};
+use rustix::fs::{
+    AtFlags, CWD, Dir, FileType, Mode, OFlags, Timespec, Timestamps, UTIME_OMIT, open, openat,
+    readlinkat, statat, utimensat,
+};
+use sha2::{Digest, Sha256};
 
 fn directory_flags() -> OFlags {
     OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC
@@ -73,7 +77,16 @@ pub fn ignore_rules(context: &Path, recipe: &Path) -> Result<String> {
 }
 
 pub fn paths(root: &Path) -> Result<Vec<String>> {
-    fn walk(dir: OwnedFd, relative: &Path, paths: &mut Vec<String>) -> Result<()> {
+    paths_excluding(root, None)
+}
+
+pub fn paths_excluding(root: &Path, excluded: Option<&Path>) -> Result<Vec<String>> {
+    fn walk(
+        dir: OwnedFd,
+        relative: &Path,
+        excluded: Option<&Path>,
+        paths: &mut Vec<String>,
+    ) -> Result<()> {
         let mut stream = Dir::new(dir)?;
         while let Some(entry) = stream.read() {
             let entry = entry?;
@@ -82,6 +95,9 @@ pub fn paths(root: &Path) -> Result<Vec<String>> {
                 continue;
             }
             let relative = relative.join(leaf);
+            if excluded.is_some_and(|path| path == relative) {
+                continue;
+            }
             let name = relative
                 .to_str()
                 .context("COPY context paths must be UTF-8")?;
@@ -91,13 +107,13 @@ pub fn paths(root: &Path) -> Result<Vec<String>> {
             if FileType::from_raw_mode(metadata.st_mode) == FileType::Directory {
                 let child = openat(dir, leaf, directory_flags(), Mode::empty())
                     .with_context(|| format!("open context directory {}", relative.display()))?;
-                walk(child, &relative, paths)?;
+                walk(child, &relative, excluded, paths)?;
             }
         }
         Ok(())
     }
     let mut entries = Vec::new();
-    walk(open_context(root)?, Path::new(""), &mut entries)?;
+    walk(open_context(root)?, Path::new(""), excluded, &mut entries)?;
     entries.sort_unstable();
     Ok(entries)
 }
@@ -157,34 +173,7 @@ pub fn copy(
     ensure!(!sources.is_empty(), "COPY requires a source");
     let dest_path = Path::new(dest);
     let dest_relative = checked_relative(&Path::new(workdir).join(dest_path), true)?;
-    let mut roots = BTreeSet::new();
-    for src in sources {
-        let relative = checked_relative(Path::new(src), false)?;
-        if relative.as_os_str().is_empty() {
-            roots.insert(PathBuf::new());
-            continue;
-        }
-        let pattern = Pattern::new(relative.to_str().context("COPY source must be UTF-8")?)?;
-        let options = MatchOptions {
-            require_literal_separator: true,
-            ..Default::default()
-        };
-        let mut matches = paths
-            .iter()
-            .map(Path::new)
-            .filter(|path| pattern.matches_path_with(path, options))
-            .peekable();
-        if matches.peek().is_none() {
-            // A literal directory can contain a re-included descendant.
-            let has_children = paths
-                .iter()
-                .any(|path| Path::new(path).starts_with(&relative));
-            ensure!(has_children, "COPY source {src:?} is absent or ignored");
-            roots.insert(relative);
-        } else {
-            roots.extend(matches.map(Path::to_owned));
-        }
-    }
+    let roots = copy_roots(paths, sources)?;
     let force_directory = dest.ends_with('/');
     ensure!(
         roots.len() == 1 || force_directory,
@@ -224,6 +213,75 @@ pub fn copy(
         }
     }
     Ok(())
+}
+
+fn copy_roots(paths: &[String], sources: &[String]) -> Result<BTreeSet<PathBuf>> {
+    let mut roots = BTreeSet::new();
+    for src in sources {
+        let relative = checked_relative(Path::new(src), false)?;
+        if relative.as_os_str().is_empty() {
+            roots.insert(PathBuf::new());
+            continue;
+        }
+        let pattern = Pattern::new(relative.to_str().context("COPY source must be UTF-8")?)?;
+        let options = MatchOptions {
+            require_literal_separator: true,
+            ..Default::default()
+        };
+        let mut matches = paths
+            .iter()
+            .map(Path::new)
+            .filter(|path| pattern.matches_path_with(path, options))
+            .peekable();
+        if matches.peek().is_none() {
+            // A literal directory can contain a re-included descendant.
+            let has_children = paths
+                .iter()
+                .any(|path| Path::new(path).starts_with(&relative));
+            ensure!(has_children, "COPY source {src:?} is absent or ignored");
+            roots.insert(relative);
+        } else {
+            roots.extend(matches.map(Path::to_owned));
+        }
+    }
+    Ok(roots)
+}
+
+/// Retain only tree entries that a stage can read out of a local context.
+pub fn snapshot_paths(
+    included: &[String],
+    copies: &[&[String]],
+    mounts: &[&str],
+) -> Result<Vec<String>> {
+    let mut roots = BTreeSet::new();
+    for operands in copies {
+        let (_, sources) = operands
+            .split_last()
+            .context("COPY requires source and destination")?;
+        roots.extend(copy_roots(included, sources)?);
+    }
+    for source in mounts {
+        let source = checked_relative(Path::new(source), false)?;
+        ensure!(
+            source.as_os_str().is_empty()
+                || included
+                    .iter()
+                    .any(|path| Path::new(path).starts_with(&source)),
+            "bind source {} is absent or ignored",
+            source.display()
+        );
+        roots.insert(source);
+    }
+    Ok(included
+        .iter()
+        .filter(|path| {
+            let path = Path::new(path);
+            roots
+                .iter()
+                .any(|root| path.starts_with(root) || root.starts_with(path))
+        })
+        .cloned()
+        .collect())
 }
 
 fn copy_entry(context: &OwnedFd, source: &Path, rootfs: &Path, target: &Path) -> Result<()> {
@@ -289,9 +347,112 @@ fn copy_entry(context: &OwnedFd, source: &Path, rootfs: &Path, target: &Path) ->
     Ok(())
 }
 
+/// Resolve a source inside an already private snapshot without following any symlink.
+pub fn mount_source(snapshot: &Path, source: &str) -> Result<PathBuf> {
+    let relative = checked_relative(Path::new(source), false)?;
+    if relative.as_os_str().is_empty() {
+        return Ok(snapshot.to_owned());
+    }
+    let root = open_context(snapshot)?;
+    let parent = source_dir(&root, relative.parent().unwrap_or(Path::new("")))?;
+    let name = relative.file_name().context("missing bind source name")?;
+    let metadata = statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW)?;
+    ensure!(
+        matches!(
+            FileType::from_raw_mode(metadata.st_mode),
+            FileType::Directory | FileType::RegularFile
+        ),
+        "bind source must be a directory or regular file"
+    );
+    Ok(snapshot.join(relative))
+}
+
+/// Normalize copied context times and hash the exact private tree used by COPY and bind mounts.
+pub fn snapshot_digest(root: &Path) -> Result<String> {
+    fn stamp(path: &Path) -> Result<()> {
+        let times = Timestamps {
+            last_access: Timespec {
+                tv_sec: 0,
+                tv_nsec: UTIME_OMIT,
+            },
+            last_modification: Timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            },
+        };
+        utimensat(CWD, path, &times, AtFlags::SYMLINK_NOFOLLOW)?;
+        Ok(())
+    }
+
+    fn bytes(hash: &mut Sha256, bytes: &[u8]) {
+        hash.update((bytes.len() as u64).to_be_bytes());
+        hash.update(bytes);
+    }
+
+    let mut hash = Sha256::new();
+    stamp(root)?;
+    let metadata = root.symlink_metadata()?;
+    hash.update(metadata.mode().to_be_bytes());
+    hash.update(metadata.uid().to_be_bytes());
+    hash.update(metadata.gid().to_be_bytes());
+    for name in paths(root)? {
+        let path = root.join(&name);
+        stamp(&path)?;
+        let metadata = path.symlink_metadata()?;
+        bytes(&mut hash, name.as_bytes());
+        hash.update(metadata.mode().to_be_bytes());
+        hash.update(metadata.uid().to_be_bytes());
+        hash.update(metadata.gid().to_be_bytes());
+        if metadata.is_file() {
+            hash.update(metadata.len().to_be_bytes());
+            let mut file = File::open(&path)?;
+            io::copy(&mut file, &mut hash)?;
+        } else if metadata.is_symlink() {
+            bytes(&mut hash, fs::read_link(&path)?.as_os_str().as_bytes());
+        } else {
+            ensure!(
+                metadata.is_dir(),
+                "unsupported context snapshot entry {}",
+                path.display()
+            );
+        }
+    }
+    Ok(format!("sha256:{:x}", hash.finalize()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_uses_filtered_paths_without_following_symlinks() -> Result<()> {
+        let context = tempfile::tempdir()?;
+        fs::create_dir(context.path().join("src"))?;
+        fs::write(context.path().join("src/keep"), b"build input")?;
+        fs::write(context.path().join("src/skip"), b"ignored")?;
+        symlink("/outside", context.path().join("escape"))?;
+        let paths = vec!["escape".into(), "src/keep".into()];
+        let selected = snapshot_paths(&paths, &[&["src/keep".into(), "/output".into()]], &[])?;
+        assert_eq!(selected, ["src/keep"]);
+        assert!(mount_source(context.path(), "escape").is_err());
+        assert!(mount_source(context.path(), "../outside").is_err());
+
+        let a = tempfile::tempdir()?;
+        let b = tempfile::tempdir()?;
+        for dest in [&a, &b] {
+            copy(
+                context.path(),
+                dest.path(),
+                &selected,
+                "/",
+                &[".".into(), "/".into()],
+            )?;
+        }
+        assert_eq!(snapshot_digest(a.path())?, snapshot_digest(b.path())?);
+        fs::write(b.path().join("src/keep"), b"changed")?;
+        assert_ne!(snapshot_digest(a.path())?, snapshot_digest(b.path())?);
+        Ok(())
+    }
 
     #[test]
     fn directory_copy_includes_only_selected_children() -> Result<()> {

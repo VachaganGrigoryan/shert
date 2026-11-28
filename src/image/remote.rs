@@ -7,26 +7,32 @@ use std::pin::Pin;
 use std::task::{Context as TaskContext, Poll};
 use tokio::io::AsyncWrite;
 
-const INDEX: &str = "application/vnd.oci.image.index.v1+json";
+mod auth;
+use auth::authorized_client;
+pub use auth::{login, logout};
+
+pub(super) const INDEX: &str = "application/vnd.oci.image.index.v1+json";
 const DOCKER_INDEX: &str = "application/vnd.docker.distribution.manifest.list.v2+json";
 const MANIFESTS: &[&str] = &[MANIFEST, DOCKER_MANIFEST];
 const REMOTE_TYPES: &[&str] = &[INDEX, DOCKER_INDEX, MANIFEST, DOCKER_MANIFEST];
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Index {
     schema_version: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    media_type: Option<String>,
     manifests: Vec<IndexEntry>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
 struct IndexEntry {
     #[serde(flatten)]
     descriptor: Descriptor,
     platform: Option<Platform>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
 struct Platform {
     os: String,
     architecture: String,
@@ -70,8 +76,8 @@ fn is_loopback(registry: &str) -> bool {
             .is_ok_and(|address| address.ip().is_loopback())
 }
 
-fn client(reference: &Reference) -> Result<Client> {
-    let loopback = is_loopback(reference.resolve_registry());
+fn client(reference: &Reference, authenticated: bool) -> Result<Client> {
+    let loopback = !authenticated && is_loopback(reference.resolve_registry());
     let protocol = if loopback {
         ClientProtocol::Http
     } else {
@@ -94,33 +100,28 @@ pub(super) fn is_official_base(reference: &Reference) -> bool {
     }
     // The release's documented immutable index and child manifests can also
     // be pulled directly, including when their config omits os.version.
+    reference.digest().is_some_and(|digest| {
+        digest == "sha256:dd01f49a7f6f967737caa8158ee0fe058f3d845382533e44ee1672fb07e72513"
+            || is_official_manifest(digest)
+    })
+}
+
+pub(super) fn is_official_manifest(digest: &str) -> bool {
     matches!(
-        reference.digest(),
-        Some(
-            "sha256:dd01f49a7f6f967737caa8158ee0fe058f3d845382533e44ee1672fb07e72513"
-                | "sha256:6c5ee7edb2cfa905654b4e018174e85811747f80fa7fe76c1e4b81a911c334e6"
-                | "sha256:d9ba397dfdc9ab57929154ce3576f0be251ea644e70924e02349105dc9ebb024"
-        )
+        digest,
+        "sha256:6c5ee7edb2cfa905654b4e018174e85811747f80fa7fe76c1e4b81a911c334e6"
+            | "sha256:d9ba397dfdc9ab57929154ce3576f0be251ea644e70924e02349105dc9ebb024"
     )
 }
 
 pub fn pull(root: &Path, reference: &str) -> Result<String> {
     let reference: Reference = reference.parse()?;
     tokio::runtime::Runtime::new()?.block_on(async {
-        let client = client(&reference)?;
+        let client = authorized_client(root, &reference, RegistryOperation::Pull).await?;
         let (initial, digest) = client
             .pull_manifest_raw(&reference, &RegistryAuth::Anonymous, REMOTE_TYPES)
             .await?;
-        ensure!(
-            sha256(&initial) == digest,
-            "wrong SHA-256 for manifest {reference}"
-        );
-        if let Some(expected) = reference.digest() {
-            ensure!(
-                digest == expected,
-                "manifest digest {digest} does not match reference {expected}"
-            );
-        }
+        verify_remote_manifest(&reference, &initial, &digest)?;
         let document: serde_json::Value = serde_json::from_slice(&initial)?;
         let (bytes, fallback_type) = if document.get("manifests").is_some() {
             let selected = serde_json::from_value::<Index>(document)?.select(&reference)?;
@@ -129,10 +130,9 @@ pub fn pull(root: &Path, reference: &str) -> Result<String> {
             let (bytes, reported) = client
                 .pull_manifest_raw(&child_ref, &RegistryAuth::Anonymous, MANIFESTS)
                 .await?;
+            verify_remote_manifest(&child_ref, &bytes, &reported)?;
             ensure!(
-                reported == selected.digest
-                    && sha256(&bytes) == selected.digest
-                    && bytes.len() as u64 == selected.size,
+                bytes.len() as u64 == selected.size,
                 "invalid manifest blob {}",
                 selected.digest
             );
@@ -148,7 +148,11 @@ pub fn pull(root: &Path, reference: &str) -> Result<String> {
         );
         fetch_blob(root, &client, &reference, &manifest.config).await?;
         let config: ConfigFile = serde_json::from_slice(&read_small_blob(root, &manifest.config)?)?;
-        validate_config(&config, &manifest, is_official_base(&reference))?;
+        validate_config(
+            &config,
+            &manifest,
+            is_official_base(&reference) || is_official_manifest(&sha256(&bytes)),
+        )?;
         for (descriptor, diff_id) in manifest.layers.iter().zip(&config.rootfs.diff_ids) {
             let path = fetch_blob(root, &client, &reference, descriptor).await?;
             verify_diff_id(&path, descriptor, diff_id)?;
@@ -167,20 +171,8 @@ pub fn push(root: &Path, reference: &str) -> Result<String> {
         "push destination must be a tag"
     );
     let image = resolve(root, reference)?;
-    let record: RefRecord = serde_json::from_reader(File::open(ref_path(root, &destination)?)?)?;
-    ensure!(
-        record.digest == image.digest,
-        "image tag changed during push, retry"
-    );
     tokio::runtime::Runtime::new()?.block_on(async {
-        let client = client(&destination)?;
-        client
-            .auth(
-                &destination,
-                &RegistryAuth::Anonymous,
-                RegistryOperation::Push,
-            )
-            .await?;
+        let client = authorized_client(root, &destination, RegistryOperation::Push).await?;
         for descriptor in image.manifest.layers.iter().chain([&image.manifest.config]) {
             let path = blob_path(root, &descriptor.digest)?;
             if !client.blob_exists(&destination, &descriptor.digest).await? {
@@ -202,10 +194,247 @@ pub fn push(root: &Path, reference: &str) -> Result<String> {
             image.digest
         );
         client
-            .push_manifest_raw(&destination, data, record.manifest_type.parse()?)
+            .push_manifest_raw(&destination, data, image.descriptor.media_type.parse()?)
             .await?;
         Ok(image.digest)
     })
+}
+
+fn index_path(root: &Path, reference: &Reference) -> Result<PathBuf> {
+    let hash = sha256(reference.whole().as_bytes());
+    Ok(root.join("indexes").join(digest_hex(&hash)?))
+}
+
+fn read_index(root: &Path, reference: &Reference) -> Result<Vec<u8>> {
+    let path = index_path(root, reference)?;
+    ensure!(
+        fs::metadata(&path)?.len() <= 16 * 1024 * 1024,
+        "image index exceeds 16 MiB"
+    );
+    Ok(fs::read(path)?)
+}
+
+pub fn manifest_create(root: &Path, destination: &str, sources: &[String]) -> Result<String> {
+    let destination: Reference = destination.parse()?;
+    ensure!(
+        destination.digest().is_none(),
+        "manifest destination must be a tag"
+    );
+    ensure!(
+        sources.len() == 2,
+        "manifest create requires two source images"
+    );
+    let sources = sources
+        .iter()
+        .map(|source| source.parse::<Reference>())
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    for source in &sources {
+        ensure!(
+            source.resolve_registry() == destination.resolve_registry()
+                && source.repository() == destination.repository(),
+            "source {source} must already be pushed to the destination repository"
+        );
+        ensure!(
+            source != &destination,
+            "source and destination tags must differ"
+        );
+    }
+    tokio::runtime::Runtime::new()?.block_on(async {
+        let client = authorized_client(root, &destination, RegistryOperation::Pull).await?;
+        let mut manifests = Vec::new();
+        for source in &sources {
+            manifests.push(native_index_entry(root, &client, source).await?);
+        }
+        manifests.sort_unstable_by(|left, right| {
+            left.platform
+                .as_ref()
+                .map(|p| &p.architecture)
+                .cmp(&right.platform.as_ref().map(|p| &p.architecture))
+        });
+        let index = Index {
+            schema_version: 2,
+            media_type: Some(INDEX.into()),
+            manifests,
+        };
+        validate_publish_index(&index)?;
+        let bytes = serde_json::to_vec(&index)?;
+        let path = index_path(root, &destination)?;
+        let dir = path.parent().context("index has no parent")?;
+        fs::create_dir_all(dir)?;
+        let mut temp = NamedTempFile::new_in(dir)?;
+        temp.write_all(&bytes)?;
+        temp.as_file().sync_all()?;
+        temp.persist(&path)?;
+        sync_parent(&path)?;
+        Ok(sha256(&bytes))
+    })
+}
+
+pub fn manifest_inspect(root: &Path, reference: &str) -> Result<String> {
+    let reference: Reference = reference.parse()?;
+    let bytes = match read_index(root, &reference) {
+        Ok(bytes) => bytes,
+        Err(error)
+            if error
+                .downcast_ref::<io::Error>()
+                .is_some_and(|e| e.kind() == io::ErrorKind::NotFound) =>
+        {
+            tokio::runtime::Runtime::new()?.block_on(async {
+                let client = authorized_client(root, &reference, RegistryOperation::Pull).await?;
+                let (bytes, digest) = client
+                    .pull_manifest_raw(&reference, &RegistryAuth::Anonymous, &[INDEX, DOCKER_INDEX])
+                    .await?;
+                verify_remote_manifest(&reference, &bytes, &digest)?;
+                Ok::<_, anyhow::Error>(bytes.to_vec())
+            })?
+        }
+        Err(error) => return Err(error),
+    };
+    let index: serde_json::Value = serde_json::from_slice(&bytes)?;
+    serde_json::from_value::<Index>(index.clone())?;
+    Ok(serde_json::to_string_pretty(&index)?)
+}
+
+pub fn manifest_push(root: &Path, destination: &str) -> Result<String> {
+    let destination: Reference = destination.parse()?;
+    ensure!(
+        destination.digest().is_none(),
+        "manifest destination must be a tag"
+    );
+    let bytes = read_index(root, &destination).context("create the local image index first")?;
+    let index: Index = serde_json::from_slice(&bytes)?;
+    validate_publish_index(&index)?;
+    let digest = sha256(&bytes);
+    tokio::runtime::Runtime::new()?.block_on(async {
+        let client = authorized_client(root, &destination, RegistryOperation::Push).await?;
+        for expected in index.manifests {
+            let source = destination.clone_with_digest(expected.descriptor.digest.clone());
+            let verified = native_index_entry(root, &client, &source).await?;
+            ensure!(
+                verified == expected,
+                "child manifest or platform changed for {source}"
+            );
+        }
+        client
+            .push_manifest_raw(&destination, bytes, INDEX.parse()?)
+            .await?;
+        let (published, reported) = client
+            .pull_manifest_raw(&destination, &RegistryAuth::Anonymous, &[INDEX])
+            .await?;
+        ensure!(
+            reported == digest && sha256(&published) == digest,
+            "registry returned a different image index after push"
+        );
+        Ok(digest)
+    })
+}
+
+fn validate_publish_index(index: &Index) -> Result<()> {
+    ensure!(
+        index.schema_version == 2 && index.media_type.as_deref() == Some(INDEX),
+        "unsupported image index schema"
+    );
+    let mut platforms = std::collections::BTreeSet::new();
+    for item in &index.manifests {
+        let platform = item
+            .platform
+            .as_ref()
+            .context("index entry has no platform")?;
+        ensure!(
+            platform.os == "freebsd",
+            "index child must be a native FreeBSD image"
+        );
+        ensure!(
+            platforms.insert(platform.architecture.as_str()),
+            "duplicate index platform {}",
+            platform.architecture
+        );
+        digest_hex(&item.descriptor.digest)?;
+        ensure!(
+            MANIFESTS.contains(&item.descriptor.media_type.as_str()),
+            "unsupported index child media type"
+        );
+    }
+    ensure!(
+        platforms.into_iter().eq(["amd64", "arm64"]),
+        "index needs freebsd/amd64 and freebsd/arm64 images"
+    );
+    Ok(())
+}
+
+async fn native_index_entry(
+    root: &Path,
+    client: &Client,
+    source: &Reference,
+) -> Result<IndexEntry> {
+    let (bytes, digest) = client
+        .pull_manifest_raw(source, &RegistryAuth::Anonymous, MANIFESTS)
+        .await?;
+    verify_remote_manifest(source, &bytes, &digest)?;
+    let manifest: Manifest = serde_json::from_slice(&bytes)?;
+    manifest.validate()?;
+    ensure!(
+        manifest.config.size <= 16 * 1024 * 1024,
+        "OCI config exceeds 16 MiB"
+    );
+    ensure!(
+        client.blob_exists(source, &manifest.config.digest).await?,
+        "missing remote config {}",
+        manifest.config.digest
+    );
+    fetch_blob(root, client, source, &manifest.config).await?;
+    let cfg: ConfigFile = serde_json::from_slice(&read_small_blob(root, &manifest.config)?)?;
+    ensure!(
+        matches!(cfg.architecture.as_str(), "amd64" | "arm64"),
+        "unsupported index child architecture {}",
+        cfg.architecture
+    );
+    validate_platform(
+        &cfg,
+        &manifest,
+        &cfg.architecture,
+        is_official_manifest(&digest),
+    )?;
+    for layer in &manifest.layers {
+        ensure!(
+            client.blob_exists(source, &layer.digest).await?,
+            "missing remote layer {}",
+            layer.digest
+        );
+    }
+    Ok(IndexEntry {
+        descriptor: Descriptor {
+            media_type: manifest.media_type.unwrap_or_else(|| {
+                if manifest.config.media_type == DOCKER_CONFIG {
+                    DOCKER_MANIFEST
+                } else {
+                    MANIFEST
+                }
+                .into()
+            }),
+            digest,
+            size: bytes.len() as u64,
+        },
+        platform: Some(Platform {
+            os: cfg.os,
+            architecture: cfg.architecture,
+        }),
+    })
+}
+
+fn verify_remote_manifest(reference: &Reference, bytes: &[u8], reported: &str) -> Result<()> {
+    ensure!(bytes.len() <= 16 * 1024 * 1024, "manifest exceeds 16 MiB");
+    ensure!(
+        sha256(bytes) == reported,
+        "wrong SHA-256 for manifest {reference}"
+    );
+    ensure!(
+        reference
+            .digest()
+            .is_none_or(|expected| expected == reported),
+        "manifest digest {reported} does not match reference"
+    );
+    Ok(())
 }
 
 async fn fetch_blob(
@@ -321,5 +550,31 @@ mod tests {
             "{message}"
         );
         assert!(message.contains("shert-images.toml"), "{message}");
+    }
+
+    #[test]
+    fn publish_requires_two_distinct_native_platforms() -> Result<()> {
+        let entry = |os: &str, architecture: &str| IndexEntry {
+            descriptor: Descriptor {
+                media_type: MANIFEST.into(),
+                digest: sha256(architecture.as_bytes()),
+                size: 1,
+            },
+            platform: Some(Platform {
+                os: os.into(),
+                architecture: architecture.into(),
+            }),
+        };
+        let mut index = Index {
+            schema_version: 2,
+            media_type: Some(INDEX.into()),
+            manifests: vec![entry("freebsd", "amd64"), entry("freebsd", "arm64")],
+        };
+        validate_publish_index(&index)?;
+        index.manifests[1] = entry("linux", "arm64");
+        assert!(validate_publish_index(&index).is_err());
+        index.manifests[1] = entry("freebsd", "amd64");
+        assert!(validate_publish_index(&index).is_err());
+        Ok(())
     }
 }

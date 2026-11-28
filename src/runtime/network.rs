@@ -8,8 +8,9 @@ use rustix::{
     io::Errno,
 };
 use serde::{Deserialize, Serialize};
+#[cfg(test)]
+use std::collections::HashSet;
 use std::{
-    collections::HashSet,
     fs::{self, File, Permissions},
     io::{self, Write},
     net::Ipv4Addr,
@@ -18,7 +19,7 @@ use std::{
 };
 
 /// How an instance's jail reaches the network.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub enum Network {
     /// No network stack (`ip4=disable ip6=disable`), the M1 behavior.
     #[default]
@@ -26,20 +27,26 @@ pub enum Network {
     /// A VNET jail on bridge `shert0` behind pf NAT. An empty `dns` list
     /// uses the host's non-loopback IPv4 nameservers.
     Bridge { dns: Vec<Ipv4Addr> },
+    Managed {
+        name: String,
+        dns: Vec<Ipv4Addr>,
+        ports: Vec<super::managed::Port>,
+    },
 }
 
-#[cfg(target_os = "freebsd")]
 pub(super) const BRIDGE: &str = "shert0";
-#[cfg(any(target_os = "freebsd", test))]
 pub(super) const GATEWAY: Ipv4Addr = Ipv4Addr::new(10, 88, 0, 1);
 #[cfg(target_os = "freebsd")]
 pub(super) const NAT_ANCHOR: &str = "shert/nat";
 #[cfg(any(target_os = "freebsd", test))]
 const ANCHOR_REFERENCE: &str = "nat-anchor \"shert/*\"";
+#[cfg(test)]
 const FIRST: Ipv4Addr = Ipv4Addr::new(10, 88, 0, 2);
+#[cfg(test)]
 const LAST: Ipv4Addr = Ipv4Addr::new(10, 88, 255, 254);
 
 /// Lowest free address in 10.88.0.2–10.88.255.254.
+#[cfg(test)]
 pub(super) fn allocate(used: &HashSet<Ipv4Addr>) -> Option<Ipv4Addr> {
     (u32::from(FIRST)..=u32::from(LAST))
         .map(Ipv4Addr::from)
@@ -52,7 +59,6 @@ pub(super) fn owner_description(token: &str) -> String {
 }
 
 /// The `description:` of a single-interface `ifconfig NAME` listing.
-#[cfg(any(target_os = "freebsd", test))]
 pub(super) fn description(ifconfig: &str) -> Option<&str> {
     ifconfig
         .lines()
@@ -72,7 +78,6 @@ pub(super) fn bridge_state(ifconfig: &str) -> (bool, bool) {
 }
 
 /// The interface of `route -n get -inet default`.
-#[cfg(any(target_os = "freebsd", test))]
 pub(super) fn route_interface(route: &str) -> Option<&str> {
     route
         .lines()
@@ -273,6 +278,14 @@ pub(super) fn save_resolv(rootfs: &Path, directory: &Path) -> Result<Saved> {
 }
 
 pub(super) fn write_resolv(rootfs: &Path, servers: &[Ipv4Addr]) -> Result<()> {
+    write_resolver(rootfs, servers, false)
+}
+
+pub(super) fn write_named_resolv(rootfs: &Path, servers: &[Ipv4Addr]) -> Result<()> {
+    write_resolver(rootfs, servers, true)
+}
+
+fn write_resolver(rootfs: &Path, servers: &[Ipv4Addr], named: bool) -> Result<()> {
     let etc = open_etc(rootfs)?;
     let flags = OFlags::WRONLY
         | OFlags::CREATE
@@ -287,6 +300,9 @@ pub(super) fn write_resolv(rootfs: &Path, servers: &[Ipv4Addr]) -> Result<()> {
         "jail /etc/resolv.conf is not a regular file"
     );
     let mut text = String::from("# Written by Shert for --network bridge\n");
+    if named {
+        text.push_str("search shert\n");
+    }
     for server in servers {
         text.push_str(&format!("nameserver {server}\n"));
     }

@@ -29,8 +29,8 @@ func invokeRaw(t *testing.T, raw string) response {
 	if err := json.Unmarshal(out.Bytes(), &result); err != nil {
 		t.Fatal(err)
 	}
-	if result.Version != 2 {
-		t.Fatalf("response version = %d, want 2", result.Version)
+	if result.Version != protocolVersion {
+		t.Fatalf("response version = %d, want %d", result.Version, protocolVersion)
 	}
 	return result
 }
@@ -45,7 +45,7 @@ RUN ["/bin/echo", "${SOURCE}", "two words", ""]
 CMD echo "$DIR"
 CMD ["/bin/echo", "hello from FreeBSD"]
 `
-	req := request{Version: 2, Operation: "parse", Recipe: recipe}
+	req := request{Version: protocolVersion, Operation: "parse", Recipe: recipe}
 	parsed := invoke(t, req)
 	if parsed.Error != "" || parsed.Base != nativeBase || parsed.Instructions != nil {
 		t.Fatalf("unexpected parse response: %+v", parsed)
@@ -74,7 +74,7 @@ CMD ["/bin/echo", "hello from FreeBSD"]
 
 func TestResolveRelativeBaseWorkdir(t *testing.T) {
 	result := invoke(t, request{
-		Version:   2,
+		Version:   protocolVersion,
 		Operation: "resolve",
 		Recipe:    "FROM " + nativeBase + "\nWORKDIR nested\n",
 		Workdir:   "/base",
@@ -89,7 +89,7 @@ func TestResolveRelativeBaseWorkdir(t *testing.T) {
 
 func TestResolveEmptyCommand(t *testing.T) {
 	result := invoke(t, request{
-		Version:   2,
+		Version:   protocolVersion,
 		Operation: "resolve",
 		Recipe:    "FROM " + nativeBase + "\nCMD []\n",
 	})
@@ -101,7 +101,7 @@ func TestResolveEmptyCommand(t *testing.T) {
 
 func TestIgnoreNegationWithinExcludedParent(t *testing.T) {
 	result := invoke(t, request{
-		Version:   2,
+		Version:   protocolVersion,
 		Operation: "ignore",
 		Patterns:  "# comment\n/drop/\n!drop/nested/keep.txt\n*.tmp\n",
 		Paths:     []string{"drop", "drop/nested", "drop/nested/keep.txt", "drop/other.txt", "trash.tmp", "live.txt"},
@@ -118,20 +118,14 @@ func TestUnsupportedRecipes(t *testing.T) {
 		name, recipe, message string
 	}{
 		{"no stage", "# comment\n", "file with no instructions"},
-		{"arg after from", from + "ARG LATE=1\n", "line 2: ARG after FROM is unsupported in M2"},
-		{"arg options", "ARG --flag=x BASE\n" + from, "line 1: ARG options"},
+		{"arg options", "ARG --flag=x BASE\n" + from, "line 1: ARG option"},
 		{"undeclared from variable", "FROM ${MISSING}:15.1\n", "line 1: FROM uses undeclared build arguments: MISSING"},
 		{"undeclared default", "ARG OTHER\nFROM ${MISSING:-alpine}\n", "line 2: FROM uses undeclared build arguments: MISSING"},
 		{"unset from variable", "ARG BASE\nFROM $BASE\n", "line 2: FROM base name ($BASE) should not be blank"},
 		{"blank base", "ARG BASE=\nFROM ${BASE}\n", "line 2: FROM base name (${BASE}) should not be blank"},
-		{"expanded scratch", "ARG BASE=scratch\nFROM $BASE\n", "FROM scratch is unsupported"},
-		{"options", from + "RUN --mount=type=cache,target=/tmp true\n", "line 2: RUN options"},
-		{"copy from", from + "COPY --from=old a /b\n", "line 2: COPY options"},
+		{"options", from + "RUN --network=host true\n", "line 2: RUN option"},
 		{"heredoc", from + "RUN <<EOF\ntrue\nEOF\n", "line 2: RUN heredocs"},
-		{"platform", "FROM --platform=linux/amd64 alpine\n", "line 1: FROM options"},
-		{"scratch", "FROM scratch\n", "line 1: FROM scratch is unsupported in M2"},
-		{"stage alias", "FROM alpine AS stage\n", "FROM aliases"},
-		{"multiple stages", from + from, "exactly one FROM"},
+		{"platform", "FROM --platform=linux/amd64 alpine\n", "line 1: FROM --platform"},
 		{"directive", "# syntax=docker/dockerfile:1\n" + from, "# syntax is unsupported"},
 		{"invalid json arguments", from + "COPY [42, \"/b\"]\n", "line 2:"},
 		{"empty run", from + "RUN []\n", "RUN requires a command"},
@@ -139,7 +133,7 @@ func TestUnsupportedRecipes(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			result := invoke(t, request{Version: 2, Operation: "parse", Recipe: test.recipe})
+			result := invoke(t, request{Version: protocolVersion, Operation: "parse", Recipe: test.recipe})
 			if !strings.Contains(result.Error, test.message) || result.Base != "" || result.Instructions != nil {
 				t.Fatalf("response = %+v, want error containing %q", result, test.message)
 			}
@@ -152,10 +146,10 @@ func TestInvalidRequests(t *testing.T) {
 		raw, message string
 	}{
 		{`{"version":1,"operation":"parse"}`, "unsupported protocol version 1"},
-		{`{"version":2,"operation":"other"}`, "unsupported operation"},
-		{`{"version":2} {"version":2}`, "exactly one request"},
-		{`{"version":2,`, "decode request"},
-		{`{"version":2,"operation":"ignore","patterns":"["}`, "parse ignore patterns"},
+		{`{"version":3,"operation":"other"}`, "unsupported operation"},
+		{`{"version":3} {"version":3}`, "exactly one request"},
+		{`{"version":3,`, "decode request"},
+		{`{"version":3,"operation":"ignore","patterns":"["}`, "parse ignore patterns"},
 	}
 	for _, test := range tests {
 		if result := invokeRaw(t, test.raw); !strings.Contains(result.Error, test.message) {
@@ -183,7 +177,7 @@ func TestMetaArgs(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			for _, operation := range []string{"parse", "resolve"} {
-				result := invoke(t, request{Version: 2, Operation: operation, Recipe: test.recipe, BuildArgs: test.buildArgs})
+				result := invoke(t, request{Version: protocolVersion, Operation: operation, Recipe: test.recipe, BuildArgs: test.buildArgs})
 				if result.Error != "" || result.Base != test.base || !reflect.DeepEqual(result.Unused, test.unused) {
 					t.Fatalf("%s response = %+v, want base %q unused %v", operation, result, test.base, test.unused)
 				}
@@ -194,7 +188,7 @@ func TestMetaArgs(t *testing.T) {
 
 func TestMetaArgsAbsentFromResolvedEnv(t *testing.T) {
 	result := invoke(t, request{
-		Version:   2,
+		Version:   protocolVersion,
 		Operation: "resolve",
 		Recipe:    "ARG META=default\nFROM " + nativeBase + "\nENV SEEN=\"[${META}]\"\nWORKDIR /$META\n",
 		BuildArgs: map[string]string{"META": "override"},
@@ -206,5 +200,62 @@ func TestMetaArgsAbsentFromResolvedEnv(t *testing.T) {
 	}
 	if result.Error != "" || result.Instructions == nil || !reflect.DeepEqual(*result.Instructions, want) {
 		t.Fatalf("unexpected resolve response: %+v, want %#v", result, want)
+	}
+}
+
+func TestStageArgumentsAndDependencies(t *testing.T) {
+	recipe := "ARG GLOBAL=global\n" +
+		"FROM --platform=$TARGETPLATFORM " + nativeBase + " AS builder\n" +
+		"ARG GLOBAL\nARG LOCAL=$GLOBAL\nENV GLOBAL=image\nRUN echo $LOCAL\n" +
+		"FROM builder AS inherited\nRUN echo $LOCAL\n" +
+		"FROM scratch AS selected\nCOPY --from=0 /payload /payload\n" +
+		"RUN --mount=type=bind,from=builder,target=/temp true\n"
+	req := request{Version: protocolVersion, Operation: "resolve", Recipe: recipe, Platform: "freebsd/arm64"}
+	parsed := invoke(t, req)
+	if parsed.Error != "" || len(parsed.Stages) != 3 || !reflect.DeepEqual(parsed.Stages[2].Dependencies, []string{"0", "builder"}) {
+		t.Fatalf("unexpected stage graph: %+v", parsed)
+	}
+	want := map[string]string{"LOCAL": "global", "GLOBAL": "global"}
+	if !reflect.DeepEqual(parsed.StageArgs, want) || !reflect.DeepEqual((*parsed.Instructions)[1].RunArgs, want) {
+		t.Fatalf("unexpected stage arguments: %+v", parsed)
+	}
+	req.Stage, req.InheritedArgs = 1, parsed.StageArgs
+	inherited := invoke(t, req)
+	if inherited.Error != "" || !reflect.DeepEqual((*inherited.Instructions)[0].RunArgs, want) {
+		t.Fatalf("unexpected inheritance: %+v", inherited)
+	}
+	req.Stage, req.InheritedArgs = 2, nil
+	selected := invoke(t, req)
+	if selected.Error != "" || len(selected.StageArgs) != 0 || selected.Base != "scratch" ||
+		(*selected.Instructions)[1].Mounts[0].From != "builder" {
+		t.Fatalf("unexpected isolated stage: %+v", selected)
+	}
+}
+
+func TestStageErrors(t *testing.T) {
+	for _, test := range []struct{ recipe, message string }{
+		{"FROM scratch\nCOPY --from=missing /x /x\nFROM scratch AS missing\n", "must precede"},
+		{"FROM scratch AS x\nFROM scratch AS x\n", "duplicate"},
+		{"FROM --platform=freebsd/amd64 scratch\n", "expected native platform"},
+		{"FROM scratch\nRUN --mount=type=secret,target=/data true\n", "mount type \"secret\" is unsupported"},
+		{"FROM scratch\nRUN --mount=target=/data,rw true\n", "read-only sources"},
+	} {
+		out := invoke(t, request{Version: protocolVersion, Operation: "resolve", Platform: "freebsd/arm64", Recipe: test.recipe})
+		if !strings.Contains(out.Error, test.message) {
+			t.Fatalf("%q: got %q, want %q", test.recipe, out.Error, test.message)
+		}
+	}
+}
+
+func TestResolveTmpfsAndLockedCacheMounts(t *testing.T) {
+	out := invoke(t, request{Version: protocolVersion, Operation: "resolve",
+		Recipe: "FROM scratch\nRUN --mount=type=tmpfs,target=/scratch,size=64k " +
+			"--mount=type=cache,id=pkg,sharing=locked,target=/pkg true\n"})
+	if out.Error != "" || out.Instructions == nil || len(*out.Instructions) != 1 {
+		t.Fatalf("unexpected response: %+v", out)
+	}
+	want := []mount{{Type: "tmpfs", Target: "/scratch", Size: 65536}, {Type: "cache", Target: "/pkg", CacheID: "pkg"}}
+	if got := (*out.Instructions)[0].Mounts; !reflect.DeepEqual(got, want) {
+		t.Fatalf("mounts = %+v, want %+v", got, want)
 	}
 }

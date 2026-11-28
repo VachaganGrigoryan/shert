@@ -171,8 +171,14 @@ func newGate(t *testing.T, milestone string) gate {
 
 // startRegistry serves a disposable in-memory registry on loopback and returns its host:port.
 func startRegistry(t *testing.T) string {
+	server := httptest.NewServer(registryHandler())
+	t.Cleanup(server.Close)
+	return strings.TrimPrefix(server.URL, "http://")
+}
+
+func registryHandler() http.Handler {
 	handler := registry.New()
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// The in-memory test registry omits the Distribution API's upload Location.
 		if repository, _, ok := strings.Cut(r.URL.Path, "/blobs/uploads/"); ok && r.Method == http.MethodPut {
 			if digest := r.URL.Query().Get("digest"); digest != "" {
@@ -180,9 +186,7 @@ func startRegistry(t *testing.T) string {
 			}
 		}
 		handler.ServeHTTP(w, r)
-	}))
-	t.Cleanup(server.Close)
-	return strings.TrimPrefix(server.URL, "http://")
+	})
 }
 
 func (g gate) lifecycle(image string) {

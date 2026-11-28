@@ -2,7 +2,7 @@
 
 ## Current baseline
 
-The M1 implementation targets the release gates below. The [compatibility matrix](COMPATIBILITY.md) records planned behavior and the evidence required to claim support. The [README](../README.md) shows the intended build workflows.
+M1, M2, and the agreed M3 core passed their gates on FreeBSD 15.1 amd64 and arm64. [M3 verification record](M3-VALIDATION.md#verification-record) The [compatibility matrix](COMPATIBILITY.md) records planned behavior and the evidence required to claim support. The [README](../README.md) shows the intended build workflows.
 
 FreeBSD 15.1 on `amd64` and `arm64` is the initial validation target. FreeBSD provides jails, VNET networking, and official OCI images for both architectures. Podman, Buildah, and `ocijail` provide reference implementations for comparison with Shert. [FreeBSD Handbook](https://docs.freebsd.org/en/books/handbook/containers/) · [OCI FreeBSD runtime configuration](https://github.com/opencontainers/runtime-spec/blob/v1.3.0/config-freebsd.md)
 

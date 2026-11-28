@@ -1,0 +1,560 @@
+use super::*;
+use std::{path::Component, process::Command};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MountSpec {
+    source: Source,
+    target: PathBuf,
+    read_only: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Source {
+    Bind(PathBuf),
+    Volume { name: String, copy: bool },
+    Tmpfs { size: Option<u64> },
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(super) struct Mounted {
+    target: PathBuf,
+    created: Vec<(PathBuf, bool)>,
+    kind: String,
+    source: Option<PathBuf>,
+    fsid: Option<[i32; 2]>,
+    parent_times: Option<ParentTimes>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct ParentTimes {
+    path: PathBuf,
+    atime: i64,
+    atime_nsec: i64,
+    mtime: i64,
+    mtime_nsec: i64,
+}
+
+impl MountSpec {
+    pub fn parse_mount(spec: &str) -> Result<Self> {
+        let mut kind = None;
+        let mut source = None;
+        let mut target = None;
+        let mut read_only = false;
+        let mut copy = true;
+        for item in spec.split(',') {
+            match item.split_once('=') {
+                Some(("type", value)) if kind.is_none() => kind = Some(value),
+                Some(("src" | "source", value)) if source.is_none() => source = Some(value),
+                Some(("dst" | "target" | "destination", value)) if target.is_none() => {
+                    target = Some(PathBuf::from(value));
+                }
+                None if matches!(item, "ro" | "readonly") => read_only = true,
+                None if item == "volume-nocopy" => copy = false,
+                _ => bail!("unsupported --mount option {item:?}"),
+            }
+        }
+        let target = target.context("--mount requires a target")?;
+        let source = source.context("--mount requires a source")?;
+        match kind {
+            Some("bind") if copy => Self::bind(source.into(), target, read_only),
+            None | Some("volume") => Self::named(source, target, read_only, copy),
+            _ => bail!("unsupported --mount type or option"),
+        }
+    }
+
+    pub fn parse_volume(spec: &str) -> Result<Self> {
+        let mut fields = spec.split(':');
+        let source = fields.next().context("-v requires a source")?;
+        let target = fields.next().context("-v requires a target")?.into();
+        let mut read_only = false;
+        let mut copy = true;
+        if let Some(options) = fields.next() {
+            for option in options.split(',') {
+                match option {
+                    "ro" => read_only = true,
+                    "rw" => read_only = false,
+                    "nocopy" => copy = false,
+                    _ => bail!("unsupported -v option {option:?}"),
+                }
+            }
+        }
+        ensure!(fields.next().is_none(), "invalid -v value");
+        if source.starts_with('/') || source.starts_with('.') {
+            ensure!(copy, "-v nocopy requires a named volume");
+            Self::bind(source.into(), target, read_only)
+        } else {
+            Self::named(source, target, read_only, copy)
+        }
+    }
+
+    fn named(name: &str, target: PathBuf, read_only: bool, copy: bool) -> Result<Self> {
+        validate_name(name)?;
+        Self::new(
+            Source::Volume {
+                name: name.into(),
+                copy,
+            },
+            target,
+            read_only,
+        )
+    }
+
+    pub fn bind(source: PathBuf, target: PathBuf, read_only: bool) -> Result<Self> {
+        let source = source.canonicalize().context("resolve bind mount source")?;
+        let metadata = fs::symlink_metadata(&source)?;
+        ensure!(
+            metadata.is_dir() || metadata.is_file(),
+            "bind source must be a file or directory"
+        );
+        Self::new(Source::Bind(source), target, read_only)
+    }
+
+    pub fn tmpfs(target: PathBuf) -> Result<Self> {
+        Self::new(Source::Tmpfs { size: None }, target, false)
+    }
+
+    pub fn tmpfs_sized(target: PathBuf, size: u64) -> Result<Self> {
+        ensure!(size > 0, "tmpfs size must be positive");
+        Self::new(Source::Tmpfs { size: Some(size) }, target, false)
+    }
+
+    fn new(source: Source, target: PathBuf, read_only: bool) -> Result<Self> {
+        let target = normalize_target(&target)?;
+        Ok(Self {
+            source,
+            target,
+            read_only,
+        })
+    }
+}
+
+fn normalize_target(path: &Path) -> Result<PathBuf> {
+    ensure!(path.is_absolute(), "mount target must be absolute");
+    let mut target = PathBuf::from("/");
+    for component in path.components().skip(1) {
+        match component {
+            Component::Normal(name) => target.push(name),
+            _ => bail!("mount target contains an invalid component"),
+        }
+    }
+    ensure!(
+        target != Path::new("/")
+            && !target.starts_with("/dev")
+            && !Path::new("/etc/resolv.conf").starts_with(&target)
+            && !target.starts_with("/etc/resolv.conf"),
+        "mount target overlaps an engine-managed path"
+    );
+    Ok(target)
+}
+
+pub(super) fn validate_mounts(specs: &[MountSpec]) -> Result<()> {
+    for (index, spec) in specs.iter().enumerate() {
+        ensure!(
+            normalize_target(&spec.target)? == spec.target,
+            "invalid mount target"
+        );
+        for prior in &specs[..index] {
+            ensure!(
+                !spec.target.starts_with(&prior.target) && !prior.target.starts_with(&spec.target),
+                "overlapping mount targets"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn validate_name(name: &str) -> Result<()> {
+    ensure!(
+        !name.is_empty()
+            && name.len() <= 63
+            && name.as_bytes()[0].is_ascii_alphanumeric()
+            && name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.')),
+        "invalid volume name {name:?}"
+    );
+    Ok(())
+}
+
+fn volumes(root: &Path) -> Result<PathBuf> {
+    let directory = root.join("volumes");
+    match create_private(&directory) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error.into()),
+    }
+    check_private(&directory)?;
+    Ok(directory)
+}
+
+pub(super) fn lock(root: &Path) -> Result<File> {
+    let volume_path = volumes(root)?;
+    let lock = open_lock(&volume_path.join(".lock"), true)?;
+    lock.lock()?;
+    Ok(lock)
+}
+
+fn ensure_volume(root: &Path, name: &str) -> Result<PathBuf> {
+    validate_name(name)?;
+    let directory = volumes(root)?;
+    let volume = directory.join(name);
+    match create_private(&volume) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error.into()),
+    }
+    check_private(&volume)?;
+    let data = volume.join("data");
+    match fs::create_dir(&data) {
+        Ok(()) => {
+            File::open(&volume)?.sync_all()?;
+            File::open(&directory)?.sync_all()?;
+        }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error.into()),
+    }
+    ensure!(
+        fs::symlink_metadata(&data)?.is_dir(),
+        "invalid volume data path"
+    );
+    Ok(data)
+}
+
+pub fn volume_create(root: &Path, name: &str) -> Result<()> {
+    let _lock = lock(root)?;
+    ensure_volume(root, name)?;
+    Ok(())
+}
+
+pub fn volume_inspect(root: &Path, name: &str) -> Result<serde_json::Value> {
+    let _lock = lock(root)?;
+    inspect_unlocked(root, name)
+}
+
+fn inspect_unlocked(root: &Path, name: &str) -> Result<serde_json::Value> {
+    validate_name(name)?;
+    let volume = volumes(root)?.join(name);
+    check_private(&volume)?;
+    let data = volume.join("data");
+    ensure!(
+        fs::symlink_metadata(&data)?.is_dir(),
+        "invalid volume data path"
+    );
+    Ok(serde_json::json!({"name": name, "mountpoint": data}))
+}
+
+pub fn volume_ls(root: &Path) -> Result<serde_json::Value> {
+    let _lock = lock(root)?;
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(volumes(root)?)? {
+        if let Some(name) = entry?.file_name().to_str().filter(|n| !n.starts_with('.')) {
+            entries.push(inspect_unlocked(root, name)?);
+        }
+    }
+    entries.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    Ok(entries.into())
+}
+
+pub fn volume_rm(root: &Path, name: &str) -> Result<()> {
+    let _lock = lock(root)?;
+    inspect_unlocked(root, name)?;
+    let instances = instances_directory(root)?;
+    let _registration = registration_lock(&instances)?;
+    for entry in fs::read_dir(instances)? {
+        let entry = entry?;
+        let filename = entry.file_name();
+        let Some(id) = filename.to_str().filter(|n| valid_id(n)) else {
+            continue;
+        };
+        let state = Record::read(&entry.path(), id)?;
+        if let Some(launch) = state.launch {
+            ensure!(
+                !launch.mounts.iter().any(
+                    |m| matches!(&m.source, Source::Volume { name: used, .. } if used == name)
+                ),
+                "volume {name} is in use by container {id}"
+            );
+        }
+    }
+    let directory = volumes(root)?;
+    let volume = directory.join(name);
+    ensure!(
+        host::mounts_in(&volume)?.is_empty() && !mount_source_active(&volume.join("data"))?,
+        "volume contains an active mount"
+    );
+    host::clear_flags(&volume)?;
+    let tombstone = directory.join(format!(".removed-{}", random_id()?));
+    fs::rename(volume, &tombstone)?;
+    File::open(&directory)?.sync_all()?;
+    fs::remove_dir_all(tombstone)?;
+    Ok(())
+}
+
+pub(super) fn prepare_references(root: &Path, specs: &[MountSpec]) -> Result<()> {
+    for spec in specs {
+        if let Source::Volume { name, .. } = &spec.source {
+            ensure_volume(root, name)?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn apply(
+    directory: &Path,
+    rootfs: &Path,
+    action: &File,
+    state: &mut Record,
+    specs: &[MountSpec],
+) -> Result<()> {
+    validate_mounts(specs)?;
+    let root = directory
+        .parent()
+        .and_then(Path::parent)
+        .context("invalid runtime directory")?;
+    for spec in specs {
+        let _volume_lock = if matches!(spec.source, Source::Volume { .. }) {
+            Some(lock(root)?)
+        } else {
+            None
+        };
+        let target = rootfs.join(spec.target.strip_prefix("/")?);
+        let (source, kind, size) = match &spec.source {
+            Source::Bind(path) => {
+                ensure!(path.canonicalize()? == *path, "bind source path changed");
+                let metadata = fs::symlink_metadata(path)?;
+                ensure!(
+                    metadata.is_dir() || metadata.is_file(),
+                    "bind source type changed"
+                );
+                ensure!(
+                    !path.starts_with(rootfs) && !rootfs.starts_with(path),
+                    "bind source overlaps the container rootfs"
+                );
+                (Some(path.clone()), "nullfs", None)
+            }
+            Source::Volume { name, .. } => (Some(ensure_volume(root, name)?), "nullfs", None),
+            Source::Tmpfs { size } => (None, "tmpfs", *size),
+        };
+        let is_file = source.as_deref().is_some_and(Path::is_file);
+        let created = mount_path(rootfs, &target, is_file)?;
+        if let Source::Volume { name, copy } = &spec.source {
+            seed_volume(
+                root,
+                name,
+                source.as_deref().context("missing volume source")?,
+                &target,
+                *copy,
+            )?;
+        }
+        let parent_times = if state.kind == Kind::Build {
+            created
+                .first()
+                .map(|(path, _)| -> Result<_> {
+                    let parent = path.parent().context("invalid mount target")?;
+                    let meta = fs::symlink_metadata(parent)?;
+                    Ok(ParentTimes {
+                        path: parent.to_owned(),
+                        atime: meta.atime(),
+                        atime_nsec: meta.atime_nsec(),
+                        mtime: meta.mtime(),
+                        mtime_nsec: meta.mtime_nsec(),
+                    })
+                })
+                .transpose()?
+        } else {
+            None
+        };
+        state.mounts.push(Mounted {
+            target: target.clone(),
+            created: if state.kind == Kind::Build {
+                created.clone()
+            } else {
+                Vec::new()
+            },
+            kind: kind.into(),
+            source: source.clone(),
+            fsid: None,
+            parent_times,
+        });
+        state.save(directory)?;
+        for (path, is_file) in created {
+            if is_file {
+                OpenOptions::new().create_new(true).write(true).open(path)?;
+            } else {
+                fs::create_dir(path)?;
+            }
+        }
+        host::mount_volume(source.as_deref(), &target, spec.read_only, size, action)?;
+        let Some(mount) = host::mounts_in(rootfs)?
+            .into_iter()
+            .find(|entry| entry.path == target)
+        else {
+            bail!("could not verify mount at {}", target.display());
+        };
+        ensure!(
+            mount.kind == kind && source.as_ref().is_none_or(|p| mount.source == *p),
+            "unexpected mount identity"
+        );
+        state
+            .mounts
+            .last_mut()
+            .context("mount journal unavailable")?
+            .fsid = Some(mount.fsid);
+        state.save(directory)?;
+    }
+    Ok(())
+}
+
+fn mount_path(root: &Path, target: &Path, is_file: bool) -> Result<Vec<(PathBuf, bool)>> {
+    let mut prefix = root.to_owned();
+    let mut created = Vec::new();
+    for component in target.strip_prefix(root)?.components() {
+        prefix.push(component);
+        let file = prefix == target && is_file;
+        match fs::symlink_metadata(&prefix) {
+            Ok(meta) if (file && meta.is_file()) || (!file && meta.is_dir()) => {}
+            Ok(_) => bail!("mount path has an unexpected type: {}", prefix.display()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                created.push((prefix.clone(), file))
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(created)
+}
+
+fn seed_volume(root: &Path, name: &str, data: &Path, target: &Path, copy: bool) -> Result<()> {
+    let volume = volumes(root)?.join(name);
+    let marker = volume.join("initialized");
+    if marker.try_exists()? {
+        return Ok(());
+    }
+    if copy && data.read_dir()?.next().transpose()?.is_none() && target.is_dir() {
+        let staging = tempfile::tempdir_in(&volume)?;
+        let staged = staging.path().join("data");
+        let status = Command::new("/bin/cp")
+            .args(["-a"])
+            .arg(target)
+            .arg(&staged)
+            .status()?;
+        ensure!(status.success(), "could not seed volume {name}");
+        fs::rename(&staged, data)?;
+    }
+    let file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(marker)?;
+    file.sync_all()?;
+    File::open(volume)?.sync_all()?;
+    Ok(())
+}
+
+pub(super) fn cleanup(
+    directory: &Path,
+    rootfs: &Path,
+    action: &File,
+    state: &mut Record,
+) -> Result<()> {
+    use rustix::fs::{AtFlags, CWD, Timespec, Timestamps, utimensat};
+    if state.mounts.is_empty() {
+        return Ok(());
+    }
+    host::ensure_no_jails(rootfs)?;
+    while let Some(record) = state.mounts.last() {
+        ensure!(
+            record.target.starts_with(rootfs) && record.target != rootfs,
+            "invalid mount journal target"
+        );
+        let mounts = host::mounts_in(rootfs)?;
+        let mut matching = mounts.iter().filter(|mount| mount.path == record.target);
+        if let Some(mount) = matching.next() {
+            ensure!(
+                matching.next().is_none()
+                    && mount.kind == record.kind
+                    && record.source.as_ref().is_none_or(|p| mount.source == *p)
+                    && record.fsid.is_none_or(|id| mount.fsid == id),
+                "mount at {} has different ownership",
+                record.target.display()
+            );
+            let expected_file = fs::symlink_metadata(&record.target)?.is_file();
+            ensure!(
+                mount_path(rootfs, &record.target, expected_file)?.is_empty(),
+                "mount target changed before unmount"
+            );
+            host::unmount_devfs(&record.target, action)?;
+        }
+        for (path, is_file) in record.created.iter().rev() {
+            ensure!(
+                record.target.starts_with(path) && path.starts_with(rootfs) && path != rootfs,
+                "invalid mount cleanup path"
+            );
+            if !mount_path(rootfs, path, *is_file)?.is_empty() {
+                continue;
+            }
+            let removed = if *is_file {
+                fs::remove_file(path)
+            } else {
+                fs::remove_dir(path)
+            };
+            match removed {
+                Ok(()) => {}
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
+                    ) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        if let Some(parent) = &record.parent_times
+            && mount_path(rootfs, &parent.path, false)?.is_empty()
+        {
+            let times = Timestamps {
+                last_access: Timespec {
+                    tv_sec: parent.atime,
+                    tv_nsec: parent.atime_nsec as _,
+                },
+                last_modification: Timespec {
+                    tv_sec: parent.mtime,
+                    tv_nsec: parent.mtime_nsec as _,
+                },
+            };
+            utimensat(CWD, &parent.path, &times, AtFlags::SYMLINK_NOFOLLOW)?;
+        }
+        state.mounts.pop();
+        state.save(directory)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn rejects_overlapping_and_reserved_paths() -> Result<()> {
+        let outer = MountSpec::parse_volume("data:/data")?;
+        let inner = MountSpec::parse_volume("nested:/data/nested")?;
+        assert!(validate_mounts(&[outer, inner]).is_err());
+        for path in ["/", "/dev/shm", "/etc", "/etc/resolv.conf", "/ok/../escape"] {
+            assert!(MountSpec::tmpfs(path.into()).is_err(), "accepted {path}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mount_destinations_must_not_follow_symlinks() -> Result<()> {
+        let area = tempfile::tempdir()?;
+        let root = area.path().join("root");
+        let outside = area.path().join("outside");
+        fs::create_dir(&root)?;
+        fs::create_dir(&outside)?;
+        symlink(&outside, root.join("alias"))?;
+        assert!(mount_path(&root, &root.join("alias/escape"), false).is_err());
+        assert_eq!(mount_path(&root, &root.join("new/target"), true)?.len(), 2);
+        Ok(())
+    }
+}

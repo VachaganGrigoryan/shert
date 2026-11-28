@@ -13,9 +13,27 @@ use std::{
 };
 
 mod host;
+mod launch;
+mod lifecycle;
+mod managed;
 mod network;
+mod relay;
+mod volume;
 
+pub use launch::jail_launch;
+pub use lifecycle::{
+    Launch, PreparedContainer, attach, create, exec, kill, prepare_run, ps, restart, start,
+    supervise, wait,
+};
+pub use managed::{network_create, network_inspect, network_ls, network_rm, network_selection};
 pub use network::Network;
+pub use volume::{MountSpec, volume_create, volume_inspect, volume_ls, volume_rm};
+
+pub fn mount_source_active(source: &Path) -> Result<bool> {
+    Ok(host::mounts_in(Path::new("/"))?
+        .iter()
+        .any(|mount| mount.source == source))
+}
 
 const OWNER: &str = "owner.lock";
 const ACTION: &str = "action.lock";
@@ -34,6 +52,7 @@ pub enum Kind {
 #[serde(rename_all = "snake_case")]
 enum Status {
     Created,
+    Starting,
     Running,
     Stopping,
     Exited,
@@ -82,6 +101,18 @@ struct Record {
     /// Pending restore of the image's /etc/resolv.conf.
     #[serde(default)]
     dns: Option<network::Saved>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    launch: Option<Launch>,
+    #[serde(default)]
+    requested_network: Network,
+    #[serde(default)]
+    network_lease_pending: bool,
+    #[serde(default)]
+    mounts: Vec<volume::Mounted>,
+    #[serde(default)]
+    temporary_dev: bool,
+    #[serde(default)]
+    dev_parent_mtime: Option<(i64, i64)>,
 }
 
 impl Record {
@@ -113,7 +144,10 @@ impl Record {
     }
 
     fn network_clear(&self) -> bool {
-        matches!(self.epair, Epair::Clear) && self.address.is_none() && self.dns.is_none()
+        matches!(self.epair, Epair::Clear)
+            && self.address.is_none()
+            && self.dns.is_none()
+            && !self.network_lease_pending
     }
 }
 
@@ -153,10 +187,16 @@ impl Instance {
             auto_remove: removable,
             jail_pending: false,
             devfs: Devfs::Clear,
-            bridge: matches!(network, Network::Bridge { .. }),
+            bridge: !matches!(network, Network::None),
             epair: Epair::Clear,
             address: None,
             dns: None,
+            launch: None,
+            network_lease_pending: false,
+            requested_network: network.clone(),
+            mounts: Vec::new(),
+            temporary_dev: false,
+            dev_parent_mtime: None,
         }
         .save(&directory)?;
         File::open(&instances)?.sync_all()?;
@@ -169,68 +209,24 @@ impl Instance {
         })
     }
 
-    pub fn execute(&self, command: &[String], env: &[String], workdir: &str) -> Result<i32> {
-        ensure!(
-            !command.is_empty() && !command[0].is_empty(),
-            "no container command"
-        );
-        ensure!(
-            Path::new(workdir).is_absolute(),
-            "jail workdir must be absolute"
-        );
-        let signals = host::Signals::install()?;
-
-        let (mut child, stdout_file, stderr_file) = {
-            let action = action_lock(&self.directory)?;
-            let mut state = Record::read(&self.directory, &self.id)?;
-            ensure!(
-                state.status == Status::Created,
-                "instance is unavailable for execution"
-            );
-            let stdout_file = append_log(&self.directory, STDOUT_LOG)?;
-            let stderr_file = append_log(&self.directory, STDERR_LOG)?;
-            prepare(
-                &self.directory,
-                &self.rootfs,
-                &self.network,
-                &action,
-                &mut state,
-            )?;
-            // Publish running under the same lock used by stop. Once the lock
-            // is released, the workload has been spawned and stop may proceed.
-            state.status = Status::Running;
-            state.save(&self.directory)?;
-            let child = host::execute(&state.jail_name(), command, env, workdir, state.kind)?;
-            (child, stdout_file, stderr_file)
+    pub fn execute_build(
+        &self,
+        command: &[String],
+        env: &[String],
+        workdir: &str,
+        user: &str,
+        mounts: &[MountSpec],
+    ) -> Result<i32> {
+        let spec = lifecycle::PayloadSpec {
+            command,
+            env,
+            workdir,
+            user,
+            mounts,
+            interactive: false,
+            tty: false,
         };
-
-        let stdout_pipe = child.stdout.take().context("missing jail stdout pipe")?;
-        let stderr_pipe = child.stderr.take().context("missing jail stderr pipe")?;
-        let stdout = thread::spawn(move || copy_output(stdout_pipe, stdout_file, io::stdout()));
-        let stderr = thread::spawn(move || copy_output(stderr_pipe, stderr_file, io::stderr()));
-
-        let exited = wait_for_payload(&mut child, &signals, self);
-        let cleaned = self.with_resources(|state, action| {
-            cleanup(&self.directory, &self.rootfs, action, state)?;
-            if state.kind == Kind::Build {
-                state.status = Status::Created;
-                state.save(&self.directory)?;
-            }
-            Ok(())
-        });
-
-        // If cleanup fails, a background jailed process could still hold a
-        // pipe open. Keep the ownership journal and let recovery retry.
-        cleaned?;
-        let stdout_result = stdout
-            .join()
-            .map_err(|_| anyhow::anyhow!("stdout relay panicked"))?;
-        let stderr_result = stderr
-            .join()
-            .map_err(|_| anyhow::anyhow!("stderr relay panicked"))?;
-        stdout_result?;
-        stderr_result?;
-        exited
+        lifecycle::execute_instance(self, spec, true, false)
     }
 
     fn with_resources<T>(&self, apply: impl FnOnce(&mut Record, &File) -> Result<T>) -> Result<T> {
@@ -327,13 +323,17 @@ fn recover_instance(directory: &Path, id: &str) -> Result<()> {
         Err(error) if is_missing(&error) => return erase(directory, id),
         Err(error) => return Err(error),
     };
-    if matches!(
-        state.status,
-        Status::Exited | Status::Failed | Status::Interrupted
-    ) && !state.disposable()
-        && !state.jail_pending
+    let resources_clear = !state.jail_pending
         && matches!(state.devfs, Devfs::Clear)
         && state.network_clear()
+        && state.mounts.is_empty()
+        && !state.temporary_dev;
+    if resources_clear
+        && ((state.status == Status::Created && state.launch.is_some() && !state.disposable())
+            || (matches!(
+                state.status,
+                Status::Exited | Status::Failed | Status::Interrupted
+            ) && !state.disposable()))
     {
         return Ok(());
     }
@@ -348,6 +348,8 @@ fn recover_instance(directory: &Path, id: &str) -> Result<()> {
 }
 
 pub fn inspect(root: &Path, id: &str) -> Result<serde_json::Value> {
+    let id = lifecycle::resolve_id(root, id)?;
+    let id = id.as_str();
     let directory = container_directory(root, id)?;
     let state = container_record(&directory, id)?;
     Ok(serde_json::json!({
@@ -356,11 +358,19 @@ pub fn inspect(root: &Path, id: &str) -> Result<serde_json::Value> {
         "state": state.status,
         "exit_code": state.exit_code,
         "auto_remove": state.auto_remove,
-        "network": if state.bridge { "bridge" } else { "none" },
+        "network": match &state.requested_network {
+            Network::Managed { name, .. } => name.as_str(),
+            _ if state.bridge => "bridge",
+            _ => "none",
+        },
+        "name": state.launch.as_ref().and_then(|spec| spec.name.as_deref()),
+        "image": state.launch.as_ref().map(|spec| spec.image.as_str()),
     }))
 }
 
 pub fn logs(root: &Path, id: &str) -> Result<()> {
+    let id = lifecycle::resolve_id(root, id)?;
+    let id = id.as_str();
     let directory = container_directory(root, id)?;
     container_record(&directory, id)?;
     let stdout = File::open(directory.join(STDOUT_LOG))?;
@@ -373,6 +383,8 @@ pub fn logs(root: &Path, id: &str) -> Result<()> {
 }
 
 pub fn stop(root: &Path, id: &str) -> Result<()> {
+    let id = lifecycle::resolve_id(root, id)?;
+    let id = id.as_str();
     let directory = container_directory(root, id)?;
     let action = action_lock(&directory)?;
     let mut state = container_record(&directory, id)?;
@@ -380,14 +392,21 @@ pub fn stop(root: &Path, id: &str) -> Result<()> {
         Status::Running | Status::Stopping => {
             state.status = Status::Stopping;
             state.save(&directory)?;
-            cleanup(&directory, &directory.join("rootfs"), &action, &mut state)
+            cleanup(&directory, &directory.join("rootfs"), &action, &mut state)?;
         }
-        Status::Created => bail!("container {id} is still starting"),
-        _ => Ok(()),
+        Status::Starting => bail!("container {id} is still starting"),
+        Status::Created => return Ok(()),
+        _ => {}
     }
+    // The supervisor needs the action lock to publish the final status.
+    // Release it before waiting for the owner lock so removal can follow.
+    drop(action);
+    lifecycle::await_owner_release(&directory, id)
 }
 
 pub fn remove(root: &Path, id: &str) -> Result<()> {
+    let id = lifecycle::resolve_id(root, id)?;
+    let id = id.as_str();
     let directory = container_directory(root, id)?;
     let owner = open_lock(&directory.join(OWNER), false)?;
     let Some(_owner) = try_lock(owner)? else {
@@ -405,6 +424,7 @@ fn prepare(
     network: &Network,
     action: &File,
     state: &mut Record,
+    mount_specs: &[MountSpec],
 ) -> Result<()> {
     ensure!(
         rootfs.canonicalize()? == rootfs,
@@ -412,16 +432,24 @@ fn prepare(
     );
     let dev = rootfs.join("dev");
     ensure!(
-        fs::symlink_metadata(&dev)
-            .with_context(|| format!("missing jail device directory {}", dev.display()))?
-            .is_dir(),
-        "jail device path must be a real directory"
-    );
-    ensure!(
         host::mounts_in(rootfs)?.is_empty(),
         "unexpected mount inside jail root"
     );
     host::ensure_no_jails(rootfs)?;
+    match fs::symlink_metadata(&dev) {
+        Ok(metadata) => ensure!(
+            metadata.is_dir(),
+            "jail device path must be a real directory"
+        ),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let parent = fs::symlink_metadata(rootfs)?;
+            state.temporary_dev = true;
+            state.dev_parent_mtime = Some((parent.mtime(), parent.mtime_nsec()));
+            state.save(directory)?;
+            fs::create_dir(&dev)?;
+        }
+        Err(error) => return Err(error.into()),
+    }
     state.devfs = Devfs::Pending;
     state.save(directory)?;
     host::mount_devfs(&dev, action)?;
@@ -431,13 +459,71 @@ fn prepare(
         "could not verify jail devfs"
     );
     state.devfs = Devfs::Mounted(mounts[0].fsid);
+    volume::apply(directory, rootfs, action, state, mount_specs)?;
     state.jail_pending = true;
     state.save(directory)?;
-    let Network::Bridge { dns } = network else {
-        return host::create_jail(&state.jail_name(), &state.token, rootfs, None, action);
+    let (name, dns, ports, managed) = match network {
+        Network::None => {
+            return host::create_jail(&state.jail_name(), &state.token, rootfs, None, action);
+        }
+        Network::Bridge { dns } => ("bridge", dns.as_slice(), &[][..], false),
+        Network::Managed { name, dns, ports } => {
+            (name.as_str(), dns.as_slice(), ports.as_slice(), true)
+        }
     };
-    let interface = attach_network(directory, rootfs, dns, action, state)?;
-    let address = state.address.context("missing bridge address")?;
+    let instances = directory.parent().context("invalid runtime directory")?;
+    let store = instances.parent().context("invalid runtime directory")?;
+    ensure!(state.network_clear(), "stale instance network state");
+    host::check_network()?;
+    let legacy = if name == "bridge" {
+        used_addresses(instances)?
+    } else {
+        HashSet::new()
+    };
+    state.network_lease_pending = true;
+    state.save(directory)?;
+    let lease = managed::lease(
+        store,
+        &state.token,
+        name,
+        ports,
+        &legacy,
+        state
+            .launch
+            .as_ref()
+            .and_then(|launch| launch.name.as_deref()),
+    )?;
+    let servers = if name == "bridge" {
+        let shared = managed::host_lock()?;
+        host::ensure_shared(&shared)?;
+        if managed {
+            managed::configure_bridge(&lease, &shared)?;
+        }
+        network::nameservers(dns)?
+    } else {
+        let shared = managed::host_lock()?;
+        managed::configure_bridge(&lease, &shared)?;
+        vec![managed::dns_server(&lease)?]
+    };
+    state.dns = Some(network::save_resolv(rootfs, directory)?);
+    state.save(directory)?;
+    if name == "bridge" {
+        network::write_resolv(rootfs, &servers)?;
+    } else {
+        network::write_named_resolv(rootfs, &servers)?;
+    }
+    state.address = Some(lease.address);
+    state.epair = Epair::Pending;
+    state.save(directory)?;
+    let host_side = host::create_epair(&state.token, action)?;
+    state.epair = Epair::Created(host_side.clone());
+    state.save(directory)?;
+    if name == "bridge" {
+        host::attach_epair(&host_side, action)?;
+    } else {
+        managed::attach(&lease, &host_side, action)?;
+    }
+    let interface = network::peer(&host_side);
     host::create_jail(
         &state.jail_name(),
         &state.token,
@@ -445,46 +531,38 @@ fn prepare(
         Some(&interface),
         action,
     )?;
-    host::configure_jail_network(&state.jail_name(), &interface, address, action)
+    if managed {
+        managed::configure_jail(&lease, &state.jail_name(), &interface, action)
+    } else {
+        host::configure_jail_network(&state.jail_name(), &interface, lease.address, action)
+    }
 }
 
-/// Inject DNS and attach an epair to `shert0`, journaling each resource
-/// before it exists. Returns the jail side of the epair.
-fn attach_network(
-    directory: &Path,
-    rootfs: &Path,
-    dns: &[Ipv4Addr],
-    action: &File,
-    state: &mut Record,
-) -> Result<String> {
-    ensure!(state.network_clear(), "stale instance network state");
-    let servers = network::nameservers(dns)?;
-    host::check_network()?;
-    let instances = directory.parent().context("invalid runtime directory")?;
-    {
-        let store = instances.parent().context("invalid runtime directory")?;
-        let shared = open_lock(&store.join("network.lock"), true)?;
-        shared.lock()?;
-        host::ensure_shared(&shared)?;
+pub(super) fn network_referenced(root: &Path, name: &str) -> Result<bool> {
+    let instances = instances_directory(root)?;
+    for entry in fs::read_dir(instances)? {
+        let entry = entry?;
+        let filename = entry.file_name();
+        let Some(id) = filename.to_str().filter(|name| valid_id(name)) else {
+            continue;
+        };
+        let state = match Record::read(&entry.path(), id) {
+            Ok(state) => state,
+            Err(err) if is_missing(&err) => continue,
+            Err(err) => return Err(err),
+        };
+        if matches!(&state.requested_network, Network::Managed { name: value, .. } if value == name)
+        {
+            return Ok(true);
+        }
     }
-    state.dns = Some(network::save_resolv(rootfs, directory)?);
-    state.save(directory)?;
-    network::write_resolv(rootfs, &servers)?;
-    {
-        // Allocation and the journal entry share the registration lock, so
-        // concurrent instances always observe each other's reservation.
-        let _registration = registration_lock(instances)?;
-        let used = used_addresses(instances)?;
-        state.address =
-            Some(network::allocate(&used).context("bridge network address pool is exhausted")?);
-        state.epair = Epair::Pending;
-        state.save(directory)?;
-    }
-    let host_side = host::create_epair(&state.token, action)?;
-    state.epair = Epair::Created(host_side.clone());
-    state.save(directory)?;
-    host::attach_epair(&host_side, action)?;
-    Ok(network::peer(&host_side))
+    Ok(false)
+}
+
+fn lock_file(path: &Path) -> Result<File> {
+    let lock = open_lock(path, true)?;
+    lock.lock()?;
+    Ok(lock)
 }
 
 fn used_addresses(instances: &Path) -> Result<HashSet<Ipv4Addr>> {
@@ -519,6 +597,16 @@ fn restore_dns(directory: &Path, rootfs: &Path, state: &mut Record) -> Result<()
 }
 
 fn cleanup(directory: &Path, rootfs: &Path, action: &File, state: &mut Record) -> Result<()> {
+    let lease = if state.network_lease_pending {
+        managed::read_lease(&state.token)?
+    } else {
+        None
+    };
+    if let Some(lease) = &lease
+        && matches!(state.requested_network, Network::Managed { .. })
+    {
+        managed::withdraw(lease, action)?;
+    }
     if state.jail_pending {
         let name = state.jail_name();
         if let Some(jail) = host::jail_state(&name, rootfs, &state.token)? {
@@ -564,6 +652,12 @@ fn cleanup(directory: &Path, rootfs: &Path, action: &File, state: &mut Record) -
         state.save(directory)?;
     }
 
+    if state.network_lease_pending {
+        managed::release(&state.token)?;
+        state.network_lease_pending = false;
+        state.save(directory)?;
+    }
+    volume::cleanup(directory, rootfs, action, state)?;
     if !matches!(state.devfs, Devfs::Clear) {
         let dev = rootfs.join("dev");
         let mounts = host::mounts_in(rootfs)?;
@@ -588,6 +682,34 @@ fn cleanup(directory: &Path, rootfs: &Path, action: &File, state: &mut Record) -
         state.devfs = Devfs::Clear;
         state.save(directory)?;
     }
+    if state.temporary_dev {
+        use rustix::fs::{AtFlags, CWD, Timespec, Timestamps, UTIME_OMIT, utimensat};
+        match fs::remove_dir(rootfs.join("dev")) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        if let Some((seconds, nanoseconds)) = state.dev_parent_mtime {
+            utimensat(
+                CWD,
+                rootfs,
+                &Timestamps {
+                    last_access: Timespec {
+                        tv_sec: 0,
+                        tv_nsec: UTIME_OMIT,
+                    },
+                    last_modification: Timespec {
+                        tv_sec: seconds,
+                        tv_nsec: nanoseconds as _,
+                    },
+                },
+                AtFlags::SYMLINK_NOFOLLOW,
+            )?;
+        }
+        state.temporary_dev = false;
+        state.dev_parent_mtime = None;
+        state.save(directory)?;
+    }
     restore_dns(directory, rootfs, state)
 }
 
@@ -595,6 +717,7 @@ fn wait_for_payload(
     child: &mut Child,
     signals: &host::Signals,
     instance: &Instance,
+    mut handle: impl FnMut(&mut Child) -> Result<()>,
 ) -> Result<i32> {
     use std::os::unix::process::ExitStatusExt;
     loop {
@@ -618,6 +741,7 @@ fn wait_for_payload(
                 .or_else(|| status.signal().map(|n| 128 + n))
                 .unwrap_or(125));
         }
+        handle(child)?;
         thread::sleep(Duration::from_millis(20));
     }
 }
@@ -823,8 +947,20 @@ mod tests {
         let build = Instance::new(store.path(), true, Kind::Build, Network::None)?;
         let path = build.directory.clone();
         drop(build);
-        recover(store.path())?;
-        assert!(!path.try_exists()?);
+        // A concurrently spawned native test helper may hold inherited
+        // CLOEXEC descriptors until its exec completes.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            recover(store.path())?;
+            if !path.try_exists()? {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "abandoned build was not recovered"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
 
         let temporary = Instance::new(store.path(), true, Kind::Container, Network::None)?;
         let id = temporary.id.clone();

@@ -4,7 +4,7 @@ Shert builds OCI images and runs them in FreeBSD jails through a Docker-style `s
 
 ## Project status
 
-The M1 native preview and M2 Dockerfile compatibility gates passed on FreeBSD 15.1 `amd64` and `arm64`. The CLI and engine are in Rust. The Dockerfile frontend and release validation are in Go. [Roadmap](docs/ROADMAP.md) · [Compatibility matrix](docs/COMPATIBILITY.md) · [M2 verification record](docs/M2-VALIDATION.md#verification-record)
+The M1 native preview, M2 Dockerfile compatibility, and M3 CLI and build gates passed on FreeBSD 15.1 `amd64` and `arm64`. The CLI and engine are in Rust. The Dockerfile frontend and release validation are in Go. [Roadmap](docs/ROADMAP.md) · [Compatibility matrix](docs/COMPATIBILITY.md) · [M3 verification record](docs/M3-VALIDATION.md#verification-record)
 
 ## Build and validate the preview
 
@@ -79,11 +79,39 @@ anchor "shert/*"
 
 [VNET bridge networking](docs/decisions/004-vnet-bridge-networking.md)
 
+### M3 workflows
+
+Use `shert create` followed by `shert start` to keep a container's launch
+configuration and writable rootfs between runs. Use `shert exec`, `shert
+attach`, and `shert wait` to interact with it. Named volumes outlive their
+containers.
+
+```sh
+shert volume create app-data
+shert network create --subnet 10.242.137.0/24 app-net
+shert run -d --name app --network app-net -v app-data:/data \
+  -p 127.0.0.1:8080:80 app-image
+```
+
+On named networks, a DNS-compatible container name resolves to that container
+from peers on the same network. Examples of publish bindings include
+`8080:80/tcp`, `127.0.0.1:5353:53/udp`, and `[::1]:8080:80/tcp`.
+External IPv6 publishing requires `net.inet6.ip6.forwarding=1`. Use
+`network create --ipv6-subnet PREFIX/64` for outbound IPv6 when the upstream
+router routes that prefix to the host.
+
+Use `build --target STAGE` for a multi-stage build and `--build-context
+NAME=DIR` for local named contexts. `--no-cache` skips stage result reuse.
+`save` and `load` exchange native OCI archives. Use `login --username USER
+--password-stdin REGISTRY` for an authenticated TLS registry.
+[M3 validation](docs/M3-VALIDATION.md)
+
 ## Decisions
 
 - [Native engine, build language, and image mapping](docs/decisions/001-native-engine-and-image-mapping.md)
 - [Rust engine and Go build frontend](docs/decisions/003-rust-engine-go-frontend.md)
 - [VNET bridge networking](docs/decisions/004-vnet-bridge-networking.md)
+- [Native M3 runtime and build](docs/decisions/005-native-m3-runtime-and-build.md)
 
 ## License
 
