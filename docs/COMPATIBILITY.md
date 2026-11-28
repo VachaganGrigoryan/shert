@@ -1,14 +1,24 @@
 # Shert compatibility
 
-The M1 native preview and M2 Dockerfile compatibility gates passed on both target architectures. This matrix tracks the `shert` CLI, build files, OCI images, and Docker clients. [M1 verification record](M1-VALIDATION.md#verification-record) · [M2 verification record](M2-VALIDATION.md#verification-record) · [Roadmap](ROADMAP.md) · [Native engine and image mapping decision](decisions/001-native-engine-and-image-mapping.md)
+M1–M4 passed on FreeBSD 15.1 `amd64` and `arm64`. This matrix tracks the `shert` CLI, build files, OCI images, and Docker clients. [M1 verification record](M1-VALIDATION.md#verification-record) · [M2 verification record](M2-VALIDATION.md#verification-record) · [M4 verification record](M4-VALIDATION.md#verification-record) · [Roadmap](ROADMAP.md)
 
 Every planned row targets FreeBSD 15.1 on both `amd64` and `arm64` unless the row specifies a narrower or deferred target. A **planned** row becomes **verified** once its gate passes on each claimed target and the matrix links to the evidence. **Platform-limited** means the feature depends on host behavior and needs its own FreeBSD contract or a platform diagnostic. Record Docker, BuildKit, and Compose reference versions alongside parity results.
 
 The M3 core gate passed on FreeBSD 15.1 amd64 and arm64. Its scope covers the lifecycle commands, named networks and volumes, native OCI archives,
 TLS registry auth, and dual-architecture indexes. Build coverage includes
 multi-stage targets, local named contexts, stage caching, and bind, tmpfs, and
-locked cache mounts. Rows marked **M3 core** describe implemented interfaces within that scope. Other planned M3 rows track follow-up coverage.
+locked cache mounts. Rows marked **M3 core** describe implemented interfaces within that scope.
 [M3 validation](M3-VALIDATION.md#verification-record)
+
+## FreeBSD installation and host integration
+
+M4.1 passed the package, host integration, and regression gates on FreeBSD 15.1 `amd64` and `arm64`. Packaged builds use the adjacent `shert-frontend` and support discovery of the legacy `shert-dockerfile` helper. [M4.1 verification record](M4.1-VALIDATION.md#verification-record) · [M4.1 roadmap](ROADMAP.md#m41-freebsd-installation-and-host-integration)
+
+| Interface | Status | Acceptance evidence |
+| --- | --- | --- |
+| FreeBSD `pkg` installation | Verified M4.1 | Installed both executables in `/usr/local/bin`, exercised builds and Compose from outside the checkout, and verified legacy helper discovery. Reused M4 projects and preserved stores, project records, and volumes across package removal and reinstall. |
+| `shert doctor`, `shert doctor --network bridge` | Verified M4.1 | Exercised frontend discovery, jail prerequisites, store permissions, VNET, forwarding, and PF checks. Verified actionable failure output and compared store and host inventories. |
+| `service shert_projects`, native `shert compose start` and `stop` | Verified M4.1 | Rebooted with two configured projects and one unlisted project. Checked configured startup order, graceful reverse shutdown, persisted data, and host inventory after teardown, including dying jails. |
 
 ## CLI
 
@@ -25,7 +35,7 @@ Command names establish the interface. Flag semantics, standard output, error be
 | `images`, `tag`, `rmi`, `save`, `load`, registry `login` and `logout` | M3 core | Verify reference listing, retagging, image removal, supported archive formats, and authenticated registry workflows. |
 | `network` and `volume` commands, `--network`, `-p`, `--mount`, `-v` | M3 core | Verify network isolation, port reachability, bind and named volume behavior, and deliberate teardown with predictable data retention. |
 | `build --target`, `--platform`, `--no-cache`, and supported cache and export options | M3 core | Verify selected stages, target validation, reproducible platform selection, cache behavior, and supported output formats. |
-| `info`, `stats`, `events`, and `system` maintenance commands | Planned M3 evaluation | Document each command's observable scope and verify its output and cleanup behavior before advertising it. |
+| Native `shert info`, `stats`, `events`, and `system` maintenance commands | Deferred | Define each command's scope and verify its output and cleanup behavior. The Compose and Docker clients section records the M4 API coverage for info and events. [FreeBSD follow-ups](ROADMAP.md#freebsd-follow-ups-after-m42) |
 
 ## Build files and Dockerfile language
 
@@ -38,13 +48,14 @@ The syntax gate compares parsed form and diagnostics with the pinned reference w
 | `FROM`, `RUN`, `COPY`, `WORKDIR`, `ENV`, `CMD` | Verified M1 | Build a single-stage recipe from a native base under both filenames. Verify local context copying, shell and JSON forms for `RUN` and `CMD`, working directory, environment, and output. |
 | `ARG` before `FROM` and mapped native base resolution | Verified M2 | Expand build arguments before exact reference lookup. Exercise defaults and explicit overrides. Verify the selected native digest and platform. |
 | Stage-scoped `ARG`, `FROM ... AS`, `FROM scratch`, `FROM --platform`, and `COPY --from` | M3 core | Verify argument scope, stage selection and reuse, empty bases, explicit native platforms, and copy sources from both stages and supported external images. Stage aliases and `scratch` bypass image mapping. Reject external images for an unsupported platform. |
-| `ADD`, `COPY` options, and non-local contexts | Planned M3 | Compare supported archive extraction, source types, checksums, ownership, and modes with the reference. Test context confinement and unsupported remote input diagnostics. |
-| `ENTRYPOINT`, `USER`, `EXPOSE`, `LABEL`, legacy `MAINTAINER`, `SHELL` | Planned M3 | Check image config and effective arguments, user and group identity, port metadata, inherited labels, and shell behavior. |
-| `ONBUILD`, `STOPSIGNAL`, `HEALTHCHECK`, `VOLUME` | Planned M3 | Verify trigger timing and inheritance, stop signaling, health transitions, and runtime volume creation. |
-| `# syntax`, `# escape`, `# check`, and heredocs | Planned M3 | Gate directive values and syntax versions individually. Compare line handling, diagnostics and heredoc behavior with the pinned reference. |
-| BuildKit mounts, cache, secrets, SSH, and exporters | Planned M3 | Gate supported `RUN --mount` types and export options individually. Verify cache hits and invalidation, expected output formats, and absence of credentials from resulting layers. |
+| `ENTRYPOINT`, `USER`, `EXPOSE`, `LABEL` | Implemented, targeted verification planned M4.2 | Check OCI config, effective arguments, user and group identity, port metadata, and inherited labels. M3 exercises entrypoint, user selection, and labels in its fixtures. |
+| Local `COPY --chmod`, numeric `COPY --chown`, `SHELL`, image `HEALTHCHECK` | Planned M4.2 | Verify file modes and numeric ownership, effective shell invocation, and image health configuration and behavior in a Compose project. [M4.2 roadmap](ROADMAP.md#m42-native-build-and-compose-compatibility) |
+| Local named contexts, stage caching, and bind, tmpfs, and locked cache mounts | M3 core | Verify local context selection, cache hits and invalidation, and execution with each supported mount type. [M3 validation](M3-VALIDATION.md) |
+| `ADD`, additional `COPY` options, and remote contexts | Deferred | Compare archive extraction, source types, checksums, and extended copy behavior with the reference. Test context confinement and remote input diagnostics. |
+| `MAINTAINER`, `ONBUILD`, `STOPSIGNAL`, `VOLUME`, parser directives, and heredocs | Deferred | Verify legacy metadata, trigger timing and inheritance, stop signaling, image-declared volumes, directives, and heredoc behavior individually. |
+| Build secrets, SSH mounts, additional caching and exporters | Deferred | Verify cache behavior, output formats, and absence of credentials from resulting layers. |
 
-Versioned frontend features, Buildx commands and drivers, and BuildKit protocol behavior each require their own evidence. The Go frontend uses the BuildKit parser for the shared grammar. [BuildKit](https://github.com/moby/buildkit) · [Docker Buildx](https://docs.docker.com/reference/cli/docker/buildx/)
+Versioned frontend features, Buildx commands and drivers, and BuildKit protocol behavior each require their own evidence. The Go frontend uses the BuildKit parser for the shared grammar. [FreeBSD follow-ups](ROADMAP.md#freebsd-follow-ups-after-m42) · [BuildKit](https://github.com/moby/buildkit) · [Docker Buildx](https://docs.docker.com/reference/cli/docker/buildx/)
 
 ## Linux image references and OCI interoperability
 
@@ -53,10 +64,10 @@ For a supported `FROM` reference, Shert expands build arguments and normalizes t
 | Feature | Status | Acceptance evidence |
 | --- | --- | --- |
 | Native manifests, upstream image index consumption, layer storage, and registry transfer | Verified M1 | Pull the README base tag and select the matching manifest from the upstream index on each host. Verify the published OCI config reports `freebsd` and the matching architecture. Round-trip through a registry, verify digests, and run the retrieved image in a jail. |
-| Exact Alpine image substitution | Verified M2 | Map `alpine:3.24.4` and its canonical `docker.io/library/alpine:3.24.4` spelling to the same FreeBSD base. Exercise the project override and show that an unrelated registry, tag, or digest without a matching rule produces a diagnostic. |
+| Exact Alpine image substitution | Verified M2 with project mapping | Map `alpine:3.24.4` and its canonical `docker.io/library/alpine:3.24.4` spelling to the same digest-pinned FreeBSD base using `shert-images.toml`. An unrelated registry, tag, or digest without a matching rule produces a diagnostic. The built-in catalog entry has no published targets yet. [Image mapping decision](decisions/001-native-engine-and-image-mapping.md) · [FreeBSD follow-ups](ROADMAP.md#freebsd-follow-ups-after-m42) |
 | Alpine package shim | Verified M2 | Reach the configured FreeBSD package source from the build jail and build the unchanged `RUN apk add --no-cache curl ca-certificates` fixture. Verify `curl` reaches and trusts the HTTPS endpoint from the runtime jail. Inspect the new layer for retained package downloads or cache indexes. Exercise unsupported options, packages, and version constraints, including a mixed supported and unsupported package list. A failed shim invocation must produce no successful layer. |
 | Multi-architecture image indexes | Verified M3 | Published a single OCI index with `freebsd/amd64` and `freebsd/arm64` descriptors. Both guests pulled it into empty stores and ran the matching image. |
-| Linux image layers, Linux binaries, and Linux-specific runtime settings | Platform-limited | Native execution runs on the FreeBSD kernel. Verify clear diagnostics for a Linux image with no mapping and inherently Linux settings such as Linux capabilities or seccomp profiles. Track any proposed FreeBSD equivalents by feature. |
+| Linux image layers, Linux binaries, and Linux-specific runtime settings | Platform-limited | Native execution runs on the FreeBSD kernel. Verify clear diagnostics for a Linux image with no mapping and Linux settings such as Linux capabilities or seccomp profiles. Track FreeBSD equivalents by feature and evaluate Linux binary compatibility on FreeBSD separately. [FreeBSD follow-ups](ROADMAP.md#freebsd-follow-ups-after-m42) |
 
 The Alpine shim covers the documented invocation and package allowlist. It executes the original `RUN` line in the replacement image and uses FreeBSD packages. [Official Alpine image tags](https://github.com/docker-library/official-images/blob/master/library/alpine) · [Alpine `apk` documentation](https://docs.alpinelinux.org/user-handbook/0.1a/Working/apk.html) · [OCI Distribution Specification](https://github.com/opencontainers/distribution-spec)
 
@@ -64,10 +75,16 @@ The Alpine shim covers the documented invocation and package allowlist. It execu
 
 | Interface | Status | Acceptance evidence |
 | --- | --- | --- |
-| Compose file discovery and `compose config` | Planned M4 | Verify `compose.yaml`, `compose.yml`, `docker-compose.yaml`, `docker-compose.yml`, explicit `-f`, and env interpolation. Compare normalized output with a pinned `docker compose config`. |
-| `compose up`, `down`, `logs` | Planned M4 | Run a two-service fixture with image or build inputs, a network, and a named volume. Verify service reachability, logs, teardown, and volume persistence. |
-| Compose extensions and further commands | Planned M4 evaluation | Track profiles, multiple file merges, `include`, dependency and health behavior, secrets, and commands such as `ps` and `exec` individually. |
-| Versioned Docker Engine API | Planned M4 | Publish the verified API version and covered endpoints. Test version negotiation, error bodies, logs, and attach or exec streams with an unmodified Docker CLI and an SDK client. |
+| Compose file discovery and `compose config` | Verified M4 | Compared normalized JSON with Docker Compose 5.5.0 across the four default filenames, explicit and implicit local merges, project naming, env files, and interpolation. |
+| Native `shert compose up`, `down`, `logs` | Verified M4 | Exercised a local build, one managed bridge per service, service aliases, named volumes, detached and foreground sessions, logs and follow, service recreation, and volume persistence. |
+| Stock `docker compose up`, `down`, `logs` | Verified M4 | Exercised preloaded native images with `--no-build --pull never` in detached and foreground sessions, logs and follow, unchanged reruns, and cleanup. |
+| Native Compose build-file discovery | Planned M4.2 | Discover a lone `Shertfile`, preserve `Dockerfile` precedence when both files exist, and honor an explicit build file. [M4.2 roadmap](ROADMAP.md#m42-native-build-and-compose-compatibility) |
+| Native `shert compose ps`, `exec`, profiles, and `service_healthy` dependencies | Planned M4.2 | Report service health, propagate the exec exit code, and exclude inactive profiles. Verify delayed and failing dependencies during `up` and boot-managed `start`, plus recreation and volume persistence. [M4.2 roadmap](ROADMAP.md#m42-native-build-and-compose-compatibility) |
+| Compose includes, scaling, and multi-network attachment | Deferred | Design and gate each feature against native service behavior. [FreeBSD follow-ups](ROADMAP.md#freebsd-follow-ups-after-m42) |
+| Docker Engine API v1.44 subset | Verified M4 workflows | The opt-in Unix socket covers negotiation, info, lifecycle, logs, events, output-only attach, and non-TTY exec. The pinned Docker CLI, Compose plugin, and Moby SDK exercise the documented workflows. [Endpoint matrix](M4-VALIDATION.md#engine-api-contract) |
+| External client registry pulls, changed-config recreation, builds, bidirectional TTY, and remote transport | Deferred | Gate each capability through the external client and API. [FreeBSD follow-ups](ROADMAP.md#freebsd-follow-ups-after-m42) |
 | Docker Desktop, Swarm, Docker plugins, and Buildx drivers | Deferred | Ecosystem integrations require separate designs and client fixtures before they move onto the roadmap. |
 
-Compose schema acceptance and service behavior have separate gates. Apply the same distinction to Docker Engine API request compatibility and the behavior of the underlying Shert operation. [Compose Specification](https://compose-spec.github.io/compose-spec/spec.html) · [Docker Engine API](https://docs.docker.com/reference/api/engine/)
+Compose schema acceptance and service behavior have separate gates. The Docker
+API scope is limited to the documented v1.44 endpoints and request options.
+[M4 validation](M4-VALIDATION.md) · [Compose Specification](https://compose-spec.github.io/compose-spec/spec.html) · [Docker Engine API](https://docs.docker.com/reference/api/engine/version/v1.44/)

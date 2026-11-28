@@ -4,7 +4,35 @@ Shert builds OCI images and runs them in FreeBSD jails through a Docker-style `s
 
 ## Project status
 
-The M1 native preview, M2 Dockerfile compatibility, and M3 CLI and build gates passed on FreeBSD 15.1 `amd64` and `arm64`. The CLI and engine are in Rust. The Dockerfile frontend and release validation are in Go. [Roadmap](docs/ROADMAP.md) · [Compatibility matrix](docs/COMPATIBILITY.md) · [M3 verification record](docs/M3-VALIDATION.md#verification-record)
+M4.1 packages passed the installation, host integration, and M1–M4 regression gates on FreeBSD 15.1 `amd64` and `arm64`. The CLI and engine are in Rust. The build and Compose frontend and release validation are in Go. [Roadmap](docs/ROADMAP.md) · [Compatibility matrix](docs/COMPATIBILITY.md) · [M4.1 verification record](docs/M4.1-VALIDATION.md#verification-record)
+
+## Install on FreeBSD
+
+Use the package built for your FreeBSD 15.1 architecture. Run as root.
+
+```sh
+pkg add /path/to/shert-0.1.0.pkg
+shert version
+shert doctor
+```
+
+The package installs `shert` and `shert-frontend` in `/usr/local/bin`. On a host configured for bridge networking, run `shert doctor --network bridge` before starting networked projects. [FreeBSD bridge prerequisites](docs/decisions/004-vnet-bridge-networking.md#host-prerequisites) · [Package build and validation](docs/M4.1-VALIDATION.md)
+
+### Start a prepared Compose project at boot
+
+From the project directory, run these commands as root. An administrator configures bridge networking before preparing the project.
+
+```sh
+shert compose -p example up -d
+sysrc shert_projects_enable=YES shert_projects_list=example
+service shert_projects start
+```
+
+Set `shert_projects_list` to a space-separated list to manage multiple prepared projects in the same store. Set `shert_projects_root` to an absolute path if you prepared them with `shert --root PATH`. The default store is `/var/db/shert`. If the store is on a separate filesystem, configure its mount in `/etc/fstab`. The service restarts saved containers in dependency order and stops them gracefully at shutdown. For manual control use `shert compose -p example start` or `shert compose -p example stop` with the same store.
+
+Run `service shert_projects stop` before changing the list or store and before upgrading or removing the package. Use `pkg delete shert` to remove the installed executables and service. The package leaves stores, volumes, and `rc.conf` settings in place.
+
+FreeBSD limits how long shutdown scripts can run. For projects with slow VNET jail teardown, allow enough time for all listed services in `rcshutdown_timeout` and set `kern.init_shutdown_timeout` above that budget. Measure teardown with `service shert_projects stop` on the host. [FreeBSD `rc.conf(5)`](https://man.freebsd.org/cgi/man.cgi?query=rc.conf&sektion=5)
 
 ## Build and validate the preview
 
@@ -12,7 +40,7 @@ On FreeBSD 15.1, install Rust and Go, then build both executables into the same 
 
 ```sh
 cargo build --locked --release
-go build -trimpath -o target/release/shert-dockerfile ./cmd/shert-dockerfile
+go build -trimpath -o target/release/shert-frontend ./cmd/shert-dockerfile
 export PATH="$PWD/target/release:$PATH"
 shert version
 ```
@@ -106,12 +134,30 @@ NAME=DIR` for local named contexts. `--no-cache` skips stage result reuse.
 --password-stdin REGISTRY` for an authenticated TLS registry.
 [M3 validation](docs/M3-VALIDATION.md)
 
+### Compose and Docker clients
+
+Use the paired frontend to render a local Compose project and run its native
+services. Published ports use Shert's managed network setup. The M4 gate passed
+on FreeBSD 15.1 amd64 and arm64.
+
+~~~
+shert compose config
+shert compose up --build -d
+shert compose logs -f
+shert compose down
+~~~
+
+A root-owned local socket also serves a Docker Engine API v1.44 subset for
+preloaded FreeBSD images. See the guest setup, covered workflows, and
+verification record. [M4 validation](docs/M4-VALIDATION.md)
+
 ## Decisions
 
 - [Native engine, build language, and image mapping](docs/decisions/001-native-engine-and-image-mapping.md)
 - [Rust engine and Go build frontend](docs/decisions/003-rust-engine-go-frontend.md)
 - [VNET bridge networking](docs/decisions/004-vnet-bridge-networking.md)
 - [Native M3 runtime and build](docs/decisions/005-native-m3-runtime-and-build.md)
+- [Native Compose and Docker API](docs/decisions/006-native-compose-and-docker-api.md)
 
 ## License
 

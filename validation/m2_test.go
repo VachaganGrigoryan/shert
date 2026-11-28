@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -218,6 +219,8 @@ var instanceJail = regexp.MustCompile(`^shert-[0-9a-f]{32}$`)
 
 // leakCheck kills a bridge build mid-RUN and checks that recovery removes only its resources.
 func (g gate) leakCheck(ctx string) {
+	baselineEpairs := g.shertEpairs()
+	baselineJails := g.shertJails()
 	created, _ := g.check(0, "/sbin/ifconfig", "epair", "create", "description", "shert-m2-unrelated", "up")
 	unrelated := strings.TrimSpace(created)
 	defer g.check(0, "/sbin/ifconfig", unrelated, "destroy")
@@ -245,7 +248,7 @@ func (g gate) leakCheck(ctx string) {
 			g.t.Fatalf("build did not reach its RUN: %s", data)
 		}
 	}
-	if len(g.shertEpairs()) == 0 || len(g.shertJails()) == 0 {
+	if len(g.shertEpairs()) <= len(baselineEpairs) || len(g.shertJails()) <= len(baselineJails) {
 		g.t.Fatal("the running bridge build has no tagged epair or jail")
 	}
 	must(g.t, cmd.Process.Kill())
@@ -257,11 +260,11 @@ func (g gate) leakCheck(ctx string) {
 	if _, stderr := g.shert(125, "push", tag); !strings.Contains(stderr, "absent from the local store") {
 		g.t.Fatalf("killed build published %s: %s", tag, stderr)
 	}
-	if epairs := g.shertEpairs(); len(epairs) != 0 {
-		g.t.Fatalf("recovery left Shert epairs %v", epairs)
+	if epairs := g.shertEpairs(); !slices.Equal(epairs, baselineEpairs) {
+		g.t.Fatalf("recovery changed Shert epairs from %v to %v", baselineEpairs, epairs)
 	}
-	if jails := g.shertJails(); len(jails) != 0 {
-		g.t.Fatalf("recovery left Shert jails %v", jails)
+	if jails := g.shertJails(); !slices.Equal(jails, baselineJails) {
+		g.t.Fatalf("recovery changed Shert jails from %v to %v", baselineJails, jails)
 	}
 	g.check(0, "/sbin/ifconfig", unrelated)
 }
@@ -278,6 +281,7 @@ func (g gate) shertEpairs() []string {
 			owned = append(owned, name)
 		}
 	}
+	slices.Sort(owned)
 	return owned
 }
 
@@ -289,5 +293,6 @@ func (g gate) shertJails() []string {
 			owned = append(owned, name)
 		}
 	}
+	slices.Sort(owned)
 	return owned
 }

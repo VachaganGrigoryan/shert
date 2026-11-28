@@ -1,10 +1,13 @@
 mod build;
+mod compose;
+mod container;
 mod context;
+mod docker_api;
+mod frontend;
 mod image;
 mod mapping;
 mod runtime;
 
-#[cfg(test)]
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, Read};
@@ -28,6 +31,16 @@ struct Cli {
 #[derive(Subcommand)]
 enum Action {
     Version,
+    /// Check host readiness without modifying the system or store.
+    Doctor {
+        #[arg(long, value_parser = ["bridge"])]
+        network: Option<String>,
+    },
+    Compose(compose::Options),
+    Serve {
+        #[arg(long)]
+        socket: PathBuf,
+    },
     Pull {
         reference: String,
     },
@@ -240,12 +253,11 @@ struct ContainerArgs {
     command: Vec<String>,
 }
 
-fn container_env(env: Vec<String>, files: &[PathBuf], overrides: &[String]) -> Result<Vec<String>> {
-    let mut values = std::collections::BTreeMap::new();
-    for entry in env {
-        let (name, value) = entry.split_once('=').context("invalid image environment")?;
-        values.insert(name.to_owned(), value.to_owned());
-    }
+fn container_env(
+    files: &[PathBuf],
+    overrides: &[String],
+) -> Result<BTreeMap<String, Option<String>>> {
+    let mut values = BTreeMap::new();
     let mut insert = |entry: &str| -> Result<()> {
         let (name, value) = entry.split_once('=').unwrap_or((entry, ""));
         ensure!(
@@ -253,11 +265,9 @@ fn container_env(env: Vec<String>, files: &[PathBuf], overrides: &[String]) -> R
             "invalid environment name"
         );
         if entry.contains('=') {
-            values.insert(name.to_owned(), value.to_owned());
-        } else if let Ok(value) = std::env::var(name) {
-            values.insert(name.to_owned(), value);
+            values.insert(name.to_owned(), Some(value.to_owned()));
         } else {
-            values.remove(name);
+            values.insert(name.to_owned(), std::env::var(name).ok());
         }
         Ok(())
     };
@@ -272,10 +282,7 @@ fn container_env(env: Vec<String>, files: &[PathBuf], overrides: &[String]) -> R
     for entry in overrides {
         insert(entry)?;
     }
-    Ok(values
-        .into_iter()
-        .map(|(name, value)| format!("{name}={value}"))
-        .collect())
+    Ok(values)
 }
 
 fn container_options(
@@ -283,18 +290,6 @@ fn container_options(
     args: ContainerArgs,
 ) -> Result<(runtime::Network, runtime::Launch, image::Image)> {
     let network = args.network.into_network(args.publish)?;
-    let image = image::resolve(root, &args.image)?;
-    let config = &image.config;
-    let mut command = match args.entrypoint {
-        Some(ref entrypoint) if entrypoint.is_empty() => Vec::new(),
-        Some(ref entrypoint) => vec![entrypoint.clone()],
-        None => config.entrypoint.clone(),
-    };
-    if !args.command.is_empty() {
-        command.extend(args.command);
-    } else if args.entrypoint.is_none() {
-        command.extend(config.cmd.iter().cloned());
-    }
     let mounts = args
         .mounts
         .iter()
@@ -305,23 +300,28 @@ fn container_options(
                 .map(|value| runtime::MountSpec::parse_volume(value)),
         )
         .collect::<Result<Vec<_>>>()?;
-    let launch = runtime::Launch {
-        name: args.name,
-        image: image.digest.clone(),
-        command,
-        env: container_env(config.env.clone(), &args.env_file, &args.env)?,
-        workdir: args.workdir.unwrap_or_else(|| {
-            if config.workdir.is_empty() {
-                "/".into()
-            } else {
-                config.workdir.clone()
-            }
-        }),
-        user: args.user.unwrap_or_else(|| config.user.clone()),
-        interactive: args.interactive,
-        tty: args.tty,
-        mounts,
-    };
+    let (launch, image) = container::resolve(
+        root,
+        container::CreateOptions {
+            name: args.name,
+            reference: args.image,
+            command: (!args.command.is_empty()).then_some(args.command),
+            entrypoint: args.entrypoint.map(|value| {
+                if value.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![value]
+                }
+            }),
+            env: container_env(&args.env_file, &args.env)?,
+            workdir: args.workdir,
+            user: args.user,
+            interactive: args.interactive,
+            tty: args.tty,
+            mounts,
+            ..Default::default()
+        },
+    )?;
     Ok((network, launch, image))
 }
 
@@ -364,6 +364,14 @@ fn execute(cli: Cli) -> Result<i32> {
         println!("shert {}", env!("CARGO_PKG_VERSION"));
         return Ok(0);
     }
+    if let Action::Doctor { network } = &cli.command {
+        return Ok(runtime::doctor::run(&cli.root, network.is_some()));
+    }
+    if let Action::Compose(options) = &cli.command
+        && options.is_config()
+    {
+        return options.config();
+    }
     ensure!(cfg!(target_os = "freebsd"), "Shert requires FreeBSD 15.1");
     if matches!(cli.command, Action::JailLaunch) {
         return runtime::jail_launch();
@@ -372,20 +380,31 @@ fn execute(cli: Cli) -> Result<i32> {
         rustix::process::geteuid().is_root(),
         "this command requires root"
     );
-    std::fs::create_dir_all(&cli.root)?;
+    let saved_project = match &cli.command {
+        Action::Compose(options) => options.saved_project()?.is_some(),
+        _ => false,
+    };
+    if saved_project {
+        ensure!(
+            cli.root.is_dir(),
+            "no prepared Compose project in {}",
+            cli.root.display()
+        );
+    } else {
+        std::fs::create_dir_all(&cli.root)?;
+    }
     let root = cli.root.canonicalize().context("resolve Shert store")?;
-    let meta = std::fs::metadata(&root)?;
-    use std::os::unix::fs::MetadataExt;
-    ensure!(
-        meta.uid() == 0 && meta.permissions().mode() & 0o022 == 0,
-        "Shert store must belong to root and exclude group/other writes"
-    );
+    validate_store(&root)?;
     if let Action::Supervise { ref id } = cli.command {
         return runtime::supervise(&root, id);
     }
-    runtime::recover(&root)?;
+    if !saved_project {
+        runtime::recover(&root)?;
+    }
     match cli.command {
-        Action::Version => unreachable!(),
+        Action::Version | Action::Doctor { .. } => unreachable!(),
+        Action::Compose(options) => options.execute(&root)?,
+        Action::Serve { socket } => docker_api::serve(&root, &socket)?,
         Action::Pull { reference } => println!("{}", image::pull(&root, &reference)?),
         Action::Push { reference } => println!("{}", image::push(&root, &reference)?),
         Action::Images => {
@@ -565,6 +584,16 @@ fn execute(cli: Cli) -> Result<i32> {
         Action::Rm { id } => runtime::remove(&root, &id)?,
     }
     Ok(0)
+}
+
+fn validate_store(root: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(root)?;
+    ensure!(
+        meta.is_dir() && meta.uid() == 0 && meta.permissions().mode() & 0o022 == 0,
+        "Shert store must be a directory owned by root without group/other writes"
+    );
+    Ok(())
 }
 
 fn main() -> ExitCode {

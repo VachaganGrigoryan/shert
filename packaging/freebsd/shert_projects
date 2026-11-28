@@ -1,0 +1,49 @@
+#!/bin/sh
+#
+# PROVIDE: shert_projects
+# REQUIRE: LOGIN pf
+# KEYWORD: shutdown nojail
+
+. /etc/rc.subr
+
+name="shert_projects"
+desc="Prepared Shert Compose projects"
+rcvar="shert_projects_enable"
+start_cmd="shert_projects_apply start"
+stop_cmd="shert_projects_apply stop"
+
+shert_projects_apply()
+(
+	action=$1
+	shift
+	case "$shert_projects_root" in
+		/*) ;;
+		*) warn "shert_projects_root must be an absolute path"; return 1 ;;
+	esac
+
+	# Split the configured list into names without expanding filename patterns.
+	set -f
+	for project in $shert_projects_list; do
+		if [ "$action" = stop ]; then
+			set -- "$project" "$@"
+		else
+			set -- "$@" "$project"
+		fi
+	done
+
+	failed=0
+	for project do
+		if ! /usr/local/bin/shert --root "$shert_projects_root" compose --project-name="$project" "$action"; then
+			warn "failed to $action Shert project $project"
+			failed=1
+		fi
+	done
+	return "$failed"
+)
+
+load_rc_config "$name"
+: "${shert_projects_enable:=NO}"
+: "${shert_projects_list=}"
+: "${shert_projects_root:=/var/db/shert}"
+shert_projects_svcj="NO"
+run_rc_command "$1"

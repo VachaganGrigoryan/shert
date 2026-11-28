@@ -1,0 +1,1243 @@
+use crate::{build, container, image, runtime};
+use anyhow::{Context, Result, bail, ensure};
+use clap::{Args, Subcommand, ValueEnum};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+#[derive(Args)]
+pub struct Options {
+    #[arg(short = 'f', long = "file", global = true)]
+    files: Vec<PathBuf>,
+    #[arg(short = 'p', long = "project-name", global = true)]
+    name: Option<String>,
+    #[arg(long = "env-file", global = true)]
+    env_files: Vec<PathBuf>,
+    #[command(subcommand)]
+    action: Action,
+}
+
+#[derive(Subcommand)]
+enum Action {
+    Config {
+        #[arg(long, value_enum, default_value = "yaml")]
+        format: Format,
+    },
+    Up {
+        #[arg(short, long)]
+        detach: bool,
+        #[arg(long)]
+        build: bool,
+    },
+    Logs {
+        #[arg(short, long)]
+        follow: bool,
+        services: Vec<String>,
+    },
+    Down {
+        #[arg(short = 'v', long)]
+        volumes: bool,
+    },
+    /// Start the existing containers of a prepared project.
+    Start,
+    /// Stop a prepared project and keep its containers, networks, and volumes.
+    Stop,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Format {
+    Yaml,
+    Json,
+}
+
+#[derive(Serialize)]
+struct Request<'a> {
+    version: u32,
+    files: &'a [PathBuf],
+    env_files: &'a [PathBuf],
+    name: Option<&'a str>,
+    format: &'a str,
+    execution: bool,
+}
+
+#[derive(Deserialize)]
+struct Response {
+    version: u32,
+    #[serde(default)]
+    config: String,
+    project: Option<Value>,
+    #[serde(default)]
+    error: String,
+}
+
+impl Options {
+    pub fn is_config(&self) -> bool {
+        matches!(self.action, Action::Config { .. })
+    }
+
+    pub fn saved_project(&self) -> Result<Option<&str>> {
+        if !matches!(self.action, Action::Start | Action::Stop) {
+            return Ok(None);
+        }
+        let name = self
+            .name
+            .as_deref()
+            .context("compose start and stop require -p PROJECT")?;
+        validate_project(name)?;
+        ensure!(
+            self.files.is_empty() && self.env_files.is_empty(),
+            "compose start and stop use saved launches; omit -f and --env-file"
+        );
+        Ok(Some(name))
+    }
+
+    fn load(&self, format: &str, execution: bool) -> Result<Response> {
+        let helper = crate::frontend::resolve()?;
+        let input = serde_json::to_vec(&Request {
+            version: 1,
+            files: &self.files,
+            env_files: &self.env_files,
+            name: self.name.as_deref(),
+            format,
+            execution,
+        })?;
+        // Compose interpolation uses the caller's environment. This is a separate
+        // helper mode from the environment-cleared Dockerfile parser protocol.
+        let mut child = Command::new(&helper)
+            .arg("compose")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .with_context(|| format!("launch paired helper {}", helper.display()))?;
+        let wrote = child
+            .stdin
+            .take()
+            .context("missing Compose helper stdin")?
+            .write_all(&input);
+        let output = child.wait_with_output()?;
+        wrote.context("send Compose helper request")?;
+        ensure!(
+            output.status.success(),
+            "Compose helper exited with {}",
+            output.status
+        );
+        let parsed: Response =
+            serde_json::from_slice(&output.stdout).context("decode Compose helper response")?;
+        ensure!(parsed.version == 1, "incompatible Compose helper protocol");
+        ensure!(parsed.error.is_empty(), "{}", parsed.error);
+        Ok(parsed)
+    }
+
+    pub fn config(&self) -> Result<i32> {
+        let Action::Config { format } = self.action else {
+            unreachable!()
+        };
+        let format = match format {
+            Format::Yaml => "yaml",
+            Format::Json => "json",
+        };
+        print!("{}", self.load(format, false)?.config);
+        Ok(0)
+    }
+
+    pub fn execute(self, root: &Path) -> Result<()> {
+        match self.action {
+            Action::Up { build, detach } => {
+                let response = self.load("json", true)?;
+                let project: Project =
+                    serde_json::from_value(response.project.context("missing Compose project")?)?;
+                project.up(root, build, detach)
+            }
+            Action::Down { volumes } => {
+                let name = self.project_name()?;
+                State::down(root, &name, volumes)
+            }
+            Action::Start | Action::Stop => {
+                let name = self
+                    .saved_project()?
+                    .context("missing saved project name")?;
+                let lock = ProjectLock::open(root, name, false)?;
+                let state = lock.load()?;
+                ensure!(
+                    !state.order.is_empty(),
+                    "Compose project {name} has no saved launches; run compose up first"
+                );
+                runtime::recover_project(root, name)?;
+                if matches!(self.action, Action::Start) {
+                    state.start(root, name)
+                } else {
+                    state.stop(root, name)
+                }
+            }
+            Action::Logs {
+                follow,
+                ref services,
+            } => {
+                let name = self.project_name()?;
+                State::logs(root, &name, follow, services)
+            }
+            Action::Config { .. } => unreachable!(),
+        }
+    }
+
+    fn project_name(&self) -> Result<String> {
+        if let Some(name) = &self.name {
+            validate_project(name)?;
+            return Ok(name.clone());
+        }
+        let response = self.load("json", false)?;
+        let config: Value = serde_json::from_str(&response.config)?;
+        let name = config["name"]
+            .as_str()
+            .context("missing Compose project name")?;
+        validate_project(name)?;
+        Ok(name.to_owned())
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Project {
+    name: String,
+    services: BTreeMap<String, Value>,
+    #[serde(default)]
+    networks: BTreeMap<String, ProjectNetwork>,
+    #[serde(default)]
+    volumes: BTreeMap<String, ProjectVolume>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Service {
+    image: Option<String>,
+    build: Option<LocalBuild>,
+    command: Option<Vec<String>>,
+    entrypoint: Option<Vec<String>>,
+    working_dir: Option<String>,
+    user: Option<String>,
+    #[serde(default)]
+    environment: BTreeMap<String, Option<String>>,
+    #[serde(default)]
+    labels: BTreeMap<String, String>,
+    networks: BTreeMap<String, Option<Endpoint>>,
+    #[serde(default)]
+    volumes: Vec<Mount>,
+    #[serde(default)]
+    ports: Vec<Port>,
+    #[serde(default)]
+    depends_on: BTreeMap<String, Dependency>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Dependency {
+    condition: String,
+    #[serde(default)]
+    restart: bool,
+    required: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Endpoint {
+    #[serde(default)]
+    aliases: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProjectNetwork {
+    name: String,
+    #[serde(default)]
+    driver: String,
+    #[serde(default)]
+    labels: BTreeMap<String, String>,
+    #[serde(default)]
+    ipam: Ipam,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Ipam {
+    #[serde(default)]
+    driver: String,
+    #[serde(default)]
+    config: Vec<Pool>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Pool {
+    subnet: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProjectVolume {
+    name: String,
+    #[serde(default)]
+    driver: String,
+    #[serde(default)]
+    labels: BTreeMap<String, String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LocalBuild {
+    context: PathBuf,
+    dockerfile: Option<PathBuf>,
+    target: Option<String>,
+    #[serde(default)]
+    args: BTreeMap<String, Option<String>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Mount {
+    #[serde(rename = "type")]
+    kind: String,
+    source: String,
+    target: PathBuf,
+    #[serde(default)]
+    read_only: bool,
+    bind: Option<Bind>,
+    volume: Option<NamedMount>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Bind {
+    #[serde(default, rename = "create_host_path")]
+    _create_host_path: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NamedMount {
+    #[serde(default)]
+    nocopy: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Port {
+    target: u16,
+    published: String,
+    protocol: String,
+    host_ip: Option<std::net::IpAddr>,
+    mode: String,
+}
+
+impl Port {
+    fn binding(&self) -> Result<String> {
+        ensure!(
+            self.mode == "ingress" || self.mode == "host",
+            "unsupported port mode"
+        );
+        let published = self
+            .published
+            .parse::<u16>()
+            .context("port must have a fixed published port")?;
+        ensure!(published != 0 && self.target != 0, "ports must be nonzero");
+        let host = match self.host_ip {
+            Some(std::net::IpAddr::V6(address)) => format!("[{address}]:"),
+            Some(address) => format!("{address}:"),
+            None => String::new(),
+        };
+        Ok(format!(
+            "{host}{published}:{}/{}",
+            self.target, self.protocol
+        ))
+    }
+}
+
+struct Desired {
+    options: container::CreateOptions,
+    network: runtime::Network,
+    build: Option<LocalBuild>,
+    dependencies: Vec<String>,
+}
+
+struct Prepared {
+    launch: runtime::Launch,
+    image: image::Image,
+    network: runtime::Network,
+    fingerprint: String,
+}
+
+impl Project {
+    fn up(self, root: &Path, rebuild: bool, detach: bool) -> Result<()> {
+        validate_project(&self.name)?;
+        let owner = self.name.as_str();
+        let desired = self.desired()?;
+        let order = dependency_order(&desired)?;
+        let signals = if detach {
+            None
+        } else {
+            Some(Signals::install()?)
+        };
+        let lock = ProjectLock::new(root, owner)?;
+        let mut state = lock.load()?;
+        let networks = self
+            .networks
+            .iter()
+            .map(|(key, network)| Ok((key.clone(), fingerprint(network)?)))
+            .collect::<Result<BTreeMap<_, _>>>()?;
+        ensure!(
+            state.networks.is_empty() || state.networks == networks,
+            "project network definitions changed; run compose down first"
+        );
+        ensure!(
+            state.order.iter().all(|name| desired.contains_key(name)),
+            "project services were removed; run compose down first"
+        );
+        self.check_resource_owners(root)?;
+        let mut existing = runtime::container_views(root)?;
+        for service in desired.values() {
+            let name = service.options.name.as_deref();
+            ensure!(
+                existing
+                    .iter()
+                    .all(|view| view.launch.name.as_deref() != name
+                        || view.launch.metadata.owner.as_deref() == Some(owner)),
+                "container name {} belongs to another owner",
+                name.unwrap_or_default()
+            );
+        }
+
+        // Build definitions can provide a tag used by an image-only service.
+        for name in &order {
+            let service = &desired[name];
+            if let Some(spec) = &service.build {
+                let tag = &service.options.reference;
+                let missing = match image::resolve(root, tag) {
+                    Ok(_) => false,
+                    Err(error) if error.is::<image::MissingImage>() => true,
+                    Err(error) => return Err(error),
+                };
+                if rebuild || missing {
+                    let file = spec.context.join(
+                        spec.dockerfile
+                            .as_deref()
+                            .unwrap_or(Path::new("Dockerfile")),
+                    );
+                    build::build(
+                        root,
+                        build::Options {
+                            file: Some(&file),
+                            tag,
+                            context: &spec.context,
+                            arguments: spec
+                                .args
+                                .iter()
+                                .filter_map(|(key, value)| {
+                                    value.as_ref().map(|value| (key.clone(), value.clone()))
+                                })
+                                .collect(),
+                            network: runtime::Network::None,
+                            target: spec.target.as_deref(),
+                            platform: None,
+                            no_cache: false,
+                            named_contexts: Vec::new(),
+                        },
+                    )
+                    .with_context(|| format!("build Compose service {name}"))?;
+                }
+            }
+        }
+        let mut prepared = BTreeMap::new();
+        for (name, spec) in desired {
+            let reference = &spec.options.reference;
+            if !reference.starts_with("sha256:")
+                && let Err(error) = image::resolve(root, reference)
+            {
+                if !error.is::<image::MissingImage>() {
+                    return Err(error);
+                }
+                image::pull(root, reference)
+                    .with_context(|| format!("pull Compose service {name}"))?;
+            }
+            let (launch, image) = container::resolve(root, spec.options)
+                .with_context(|| format!("resolve Compose service {name}"))?;
+            runtime::validate_launch(&launch).with_context(|| format!("service {name}"))?;
+            let fingerprint = fingerprint(&(&launch, &spec.network))?;
+            prepared.insert(
+                name,
+                Prepared {
+                    launch,
+                    image,
+                    network: spec.network,
+                    fingerprint,
+                },
+            );
+        }
+
+        // Record intent before touching resources. Authoritative ownership lives
+        // with the resources, so retry can find allocations made before a crash.
+        state.networks = networks;
+        state.order.clone_from(&order);
+        lock.save(&state)?;
+        for (key, network) in &self.networks {
+            runtime::network_create_with(
+                root,
+                &network.name,
+                network.ipam.config.first().map(|pool| pool.subnet.as_str()),
+                None,
+                metadata(owner, "network", key, &network.labels),
+            )
+            .with_context(|| format!("create Compose network {key}"))?;
+        }
+        for (key, volume) in &self.volumes {
+            runtime::volume_create_with(
+                root,
+                &volume.name,
+                metadata(owner, "volume", key, &volume.labels),
+            )
+            .with_context(|| format!("create Compose volume {key}"))?;
+        }
+
+        let mut sessions = Vec::new();
+        let mut containers = Vec::new();
+        for name in &order {
+            let service = prepared.remove(name).context("missing prepared service")?;
+            let position = existing
+                .iter()
+                .position(|view| view.launch.name == service.launch.name);
+            let prior = position.map(|index| existing.swap_remove(index));
+            let prior = match prior {
+                Some(view)
+                    if fingerprint(&(&view.launch, &view.network))? != service.fingerprint =>
+                {
+                    runtime::stop_graceful(root, &view.id, GRACE)?;
+                    runtime::remove_owned(root, &view.id, owner)?;
+                    None
+                }
+                other => other,
+            };
+            let (id, running) = match prior {
+                Some(view) => (view.id, view.state == runtime::Status::Running),
+                None => {
+                    let id =
+                        runtime::create(root, false, service.network, service.launch, |path| {
+                            image::unpack(root, &service.image, path)
+                        })?;
+                    (id, false)
+                }
+            };
+            if !detach {
+                sessions.push(Session::open(
+                    root,
+                    name,
+                    &id,
+                    runtime::LogMode::Attach { history: false },
+                )?);
+            }
+            containers.push((id, running));
+        }
+        for (id, running) in &mut containers {
+            if signals.is_some() && INTERRUPTED.load(Ordering::Relaxed) {
+                break;
+            }
+            if !*running {
+                ensure!(
+                    runtime::start(root, id, false)? == 0,
+                    "start Compose container {id} failed"
+                );
+                *running = true;
+            }
+        }
+        drop(lock);
+        if !detach {
+            let result = stream(&mut sessions, true);
+            if INTERRUPTED.load(Ordering::Relaxed) {
+                let _lock = ProjectLock::new(root, owner)?;
+                let mut stop_result = Ok(());
+                for (session, (id, running)) in sessions.iter_mut().zip(&containers).rev() {
+                    if !running {
+                        session.done = true;
+                        continue;
+                    }
+                    if let Err(error) = runtime::stop_graceful(root, id, GRACE)
+                        && stop_result.is_ok()
+                    {
+                        stop_result = Err(error);
+                    }
+                }
+                stop_result?;
+                stream(&mut sessions, false)?;
+            }
+            result?;
+        }
+        Ok(())
+    }
+
+    fn check_resource_owners(&self, root: &Path) -> Result<()> {
+        let networks = runtime::network_infos(root)?;
+        let volumes = runtime::volume_infos(root)?;
+        for (key, network) in &self.networks {
+            if let Some(existing) = networks.iter().find(|entry| entry.name == network.name) {
+                ensure!(
+                    existing.metadata == metadata(&self.name, "network", key, &network.labels),
+                    "network {} belongs to another owner or has different labels",
+                    network.name
+                );
+            }
+        }
+        for (key, volume) in &self.volumes {
+            if let Some(existing) = volumes.iter().find(|entry| entry.name == volume.name) {
+                ensure!(
+                    existing.metadata == metadata(&self.name, "volume", key, &volume.labels),
+                    "volume {} belongs to another owner or has different labels",
+                    volume.name
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn desired(&self) -> Result<BTreeMap<String, Desired>> {
+        let mut resource_names = BTreeSet::new();
+        for (key, network) in &self.networks {
+            validate_resource(&network.name)?;
+            ensure!(
+                !matches!(network.name.as_str(), "bridge" | "none"),
+                "network {key}: reserved name"
+            );
+            ensure!(
+                resource_names.insert(&network.name),
+                "duplicate network name {}",
+                network.name
+            );
+            ensure!(
+                matches!(network.driver.as_str(), "" | "bridge"),
+                "network {key}: only the bridge driver is supported"
+            );
+            ensure!(
+                matches!(network.ipam.driver.as_str(), "" | "default")
+                    && network.ipam.config.len() <= 1,
+                "network {key}: one IPv4 subnet is supported"
+            );
+            validate_labels(&network.labels).with_context(|| format!("network {key}"))?;
+        }
+        resource_names.clear();
+        for (key, volume) in &self.volumes {
+            validate_resource(&volume.name)?;
+            ensure!(
+                resource_names.insert(&volume.name),
+                "duplicate volume name {}",
+                volume.name
+            );
+            ensure!(
+                matches!(volume.driver.as_str(), "" | "local"),
+                "volume {key}: only the local driver is supported"
+            );
+            validate_labels(&volume.labels).with_context(|| format!("volume {key}"))?;
+        }
+        let mut desired = BTreeMap::new();
+        let mut aliases = BTreeSet::new();
+        let mut project_ports = Vec::new();
+        for (name, data) in &self.services {
+            let service: Service =
+                serde_json::from_value(data.clone()).with_context(|| format!("service {name}"))?;
+            ensure!(
+                service.networks.len() == 1,
+                "service {name}: exactly one bridge network is supported"
+            );
+            let (network_key, endpoint) = service
+                .networks
+                .into_iter()
+                .next()
+                .context("missing network")?;
+            let network_name = &self
+                .networks
+                .get(&network_key)
+                .context("unknown service network")?
+                .name;
+            let mut names = endpoint
+                .map(|endpoint| endpoint.aliases)
+                .unwrap_or_default();
+            names.push(name.clone());
+            for alias in &mut names {
+                alias.make_ascii_lowercase();
+                validate_alias(alias).with_context(|| format!("service {name}"))?;
+            }
+            names.sort();
+            names.dedup();
+            for alias in &names {
+                ensure!(
+                    aliases.insert((network_name, alias.clone())),
+                    "network {network_name}: duplicate alias {alias}"
+                );
+            }
+            let ports = service
+                .ports
+                .iter()
+                .map(Port::binding)
+                .collect::<Result<Vec<_>>>()
+                .with_context(|| format!("service {name}: ports"))?;
+            project_ports.extend(ports.iter().cloned());
+            let network = runtime::network_selection(network_name.clone(), Vec::new(), ports)?;
+            let mounts = service
+                .volumes
+                .into_iter()
+                .map(|item| match item.kind.as_str() {
+                    "bind" if item.volume.is_none() => {
+                        let _bind_options = item.bind;
+                        runtime::MountSpec::bind(item.source.into(), item.target, item.read_only)
+                    }
+                    "volume" if item.bind.is_none() => {
+                        let volume = self
+                            .volumes
+                            .get(&item.source)
+                            .context("unknown named volume")?;
+                        runtime::MountSpec::named(
+                            &volume.name,
+                            item.target,
+                            item.read_only,
+                            !item.volume.is_some_and(|opts| opts.nocopy),
+                        )
+                    }
+                    _ => bail!("unsupported service mount type or options {}", item.kind),
+                })
+                .collect::<Result<Vec<_>>>()
+                .with_context(|| format!("service {name}: volumes"))?;
+            runtime::validate_mounts(&mounts)?;
+            let mut dependencies = Vec::new();
+            for (key, dependency) in service.depends_on {
+                ensure!(
+                    dependency.condition == "service_started"
+                        && dependency.required
+                        && !dependency.restart,
+                    "service {name}: depends_on {key} requires service_started without restart"
+                );
+                dependencies.push(key);
+            }
+            validate_labels(&service.labels).with_context(|| format!("service {name}"))?;
+            let mut labels = service.labels;
+            labels.insert("com.docker.compose.project".into(), self.name.clone());
+            labels.insert("com.docker.compose.service".into(), name.clone());
+            let container_name = format!("{}-{name}-1", self.name);
+            validate_resource(&container_name)?;
+            let reference = match service.image {
+                Some(value) => value,
+                None if service.build.is_some() => format!("{}-{name}:latest", self.name),
+                None => bail!("service {name} requires image or build"),
+            };
+            if let Some(spec) = &service.build {
+                ensure!(
+                    spec.context.is_absolute() && spec.context.is_dir(),
+                    "service {name}: build context must be a local directory"
+                );
+            }
+            let options = container::CreateOptions {
+                name: Some(container_name),
+                reference,
+                command: service.command,
+                entrypoint: service.entrypoint,
+                env: service.environment,
+                workdir: service.working_dir,
+                user: service.user,
+                mounts,
+                labels,
+                owner: Some(self.name.clone()),
+                aliases: names,
+                ..Default::default()
+            };
+            desired.insert(
+                name.clone(),
+                Desired {
+                    options,
+                    network,
+                    build: service.build,
+                    dependencies,
+                },
+            );
+        }
+        runtime::network_selection("compose-preflight".into(), Vec::new(), project_ports)
+            .context("project port bindings")?;
+        Ok(desired)
+    }
+}
+
+fn dependency_order(services: &BTreeMap<String, Desired>) -> Result<Vec<String>> {
+    let mut visited = BTreeSet::new();
+    let mut order = Vec::new();
+    while order.len() < services.len() {
+        let old = order.len();
+        for (name, service) in services {
+            if !visited.contains(name)
+                && service.dependencies.iter().all(|key| visited.contains(key))
+            {
+                visited.insert(name.clone());
+                order.push(name.clone());
+            }
+        }
+        ensure!(
+            old != order.len(),
+            "Compose dependency cycle or missing service"
+        );
+    }
+    Ok(order)
+}
+
+fn metadata(
+    owner: &str,
+    kind: &str,
+    key: &str,
+    custom: &BTreeMap<String, String>,
+) -> runtime::ResourceMetadata {
+    let mut labels = custom.clone();
+    labels.insert("com.docker.compose.project".into(), owner.into());
+    labels.insert(format!("com.docker.compose.{kind}"), key.into());
+    runtime::ResourceMetadata {
+        labels,
+        owner: Some(owner.into()),
+    }
+}
+
+fn validate_labels(labels: &BTreeMap<String, String>) -> Result<()> {
+    ensure!(
+        !labels
+            .keys()
+            .any(|key| key.starts_with("com.docker.compose.")),
+        "reserved Compose label"
+    );
+    Ok(())
+}
+
+fn validate_project(name: &str) -> Result<()> {
+    ensure!(
+        name.len() <= 63
+            && name
+                .as_bytes()
+                .first()
+                .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+            && name
+                .bytes()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'-' | b'_')),
+        "invalid Compose project name {name:?}"
+    );
+    Ok(())
+}
+
+fn validate_resource(name: &str) -> Result<()> {
+    ensure!(
+        name.len() <= 63
+            && name
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphanumeric)
+            && name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.')),
+        "invalid Compose resource name {name:?}"
+    );
+    Ok(())
+}
+
+fn validate_alias(name: &str) -> Result<()> {
+    ensure!(
+        name.len() <= 63
+            && name
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphanumeric)
+            && name
+                .as_bytes()
+                .last()
+                .is_some_and(u8::is_ascii_alphanumeric)
+            && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-'),
+        "invalid DNS alias {name:?}"
+    );
+    Ok(())
+}
+
+fn fingerprint(value: &impl Serialize) -> Result<String> {
+    Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(value)?)))
+}
+
+const GRACE: Duration = Duration::from_secs(10);
+
+#[derive(Default, Serialize, Deserialize)]
+struct State {
+    order: Vec<String>,
+    networks: BTreeMap<String, String>,
+}
+
+struct ProjectLock {
+    dir: PathBuf,
+    _lock: File,
+}
+
+impl ProjectLock {
+    fn new(root: &Path, name: &str) -> Result<Self> {
+        Self::open(root, name, true)
+    }
+
+    fn open(root: &Path, name: &str, create: bool) -> Result<Self> {
+        validate_project(name)?;
+        let projects = root.join("compose");
+        let dir = projects.join(name);
+        for path in [&projects, &dir] {
+            if create {
+                match DirBuilder::new().mode(0o700).create(path) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            let meta = fs::symlink_metadata(path)
+                .with_context(|| format!("open Compose project {name} at {}", path.display()))?;
+            ensure!(
+                meta.is_dir() && meta.uid() == 0 && meta.mode() & 0o077 == 0,
+                "unsafe project directory {}",
+                path.display()
+            );
+        }
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(create)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(dir.join("lock"))?;
+        ensure!(lock.metadata()?.is_file(), "invalid Compose project lock");
+        lock.lock()?;
+        Ok(Self { dir, _lock: lock })
+    }
+
+    fn load(&self) -> Result<State> {
+        match fs::read(self.dir.join("state.json")) {
+            Ok(data) => Ok(serde_json::from_slice(&data)?),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(State::default()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn save(&self, state: &State) -> Result<()> {
+        let mut file = tempfile::NamedTempFile::new_in(&self.dir)?;
+        serde_json::to_writer(file.as_file_mut(), state)?;
+        file.as_file().sync_all()?;
+        file.persist(self.dir.join("state.json"))?;
+        File::open(&self.dir)?.sync_all()?;
+        Ok(())
+    }
+}
+
+impl State {
+    fn ordered_services(
+        &self,
+        root: &Path,
+        name: &str,
+    ) -> Result<Vec<(String, runtime::ContainerView)>> {
+        let mut services = Self::owned_services(root, name)?;
+        services.sort_by_key(|(service, _)| self.order.iter().position(|entry| entry == service));
+        Ok(services)
+    }
+
+    fn start(&self, root: &Path, name: &str) -> Result<()> {
+        let services = self.ordered_services(root, name)?;
+        let recorded = self.order.iter().collect::<BTreeSet<_>>();
+        ensure!(
+            recorded.len() == self.order.len()
+                && services.len() == self.order.len()
+                && self
+                    .order
+                    .iter()
+                    .zip(&services)
+                    .all(|(expected, (actual, _))| expected == actual),
+            "Compose project {name} has incomplete or unexpected saved launches; run compose up first"
+        );
+        for (service, view) in &services {
+            ensure!(
+                !matches!(
+                    view.state,
+                    runtime::Status::Starting | runtime::Status::Stopping
+                ),
+                "Compose service {service} is changing state; retry after it settles"
+            );
+            runtime::validate_launch(&view.launch)
+                .with_context(|| format!("validate saved launch for Compose service {service}"))?;
+        }
+        let mut started = Vec::new();
+        for (service, view) in &services {
+            if view.state == runtime::Status::Running {
+                continue;
+            }
+            match runtime::start_generation(root, &view.id) {
+                Ok(generation) => {
+                    started.push((service.as_str(), view.id.as_str(), Some(generation)))
+                }
+                Err(error) => {
+                    let error = error.context(format!("start Compose service {service}"));
+                    return match Self::stop_services(root, started.into_iter().rev()) {
+                        Ok(()) => Err(error),
+                        Err(cleanup) => Err(error.context(format!("rollback failed: {cleanup:#}"))),
+                    };
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn stop(&self, root: &Path, name: &str) -> Result<()> {
+        let services = self.ordered_services(root, name)?;
+        Self::stop_services(
+            root,
+            services
+                .iter()
+                .rev()
+                .map(|(service, view)| (service.as_str(), view.id.as_str(), None)),
+        )
+    }
+
+    fn stop_services<'a>(
+        root: &Path,
+        services: impl Iterator<Item = (&'a str, &'a str, Option<u64>)>,
+    ) -> Result<()> {
+        let mut failures = Vec::new();
+        for (service, id, generation) in services {
+            let result = match generation {
+                Some(generation) => runtime::stop_graceful_generation(root, id, GRACE, generation),
+                None => runtime::container_view(root, id).and_then(|view| {
+                    ensure!(
+                        view.state != runtime::Status::Starting,
+                        "container {id} is still starting"
+                    );
+                    runtime::stop_graceful(root, id, GRACE)
+                }),
+            };
+            if let Err(error) = result {
+                failures.push(format!("{service}: {error:#}"));
+            }
+        }
+        ensure!(
+            failures.is_empty(),
+            "stop Compose services failed: {}",
+            failures.join("; ")
+        );
+        Ok(())
+    }
+
+    fn down(root: &Path, name: &str, volumes: bool) -> Result<()> {
+        let lock = ProjectLock::new(root, name)?;
+        let state = lock.load()?;
+        let mut containers = Self::containers(root, name)?;
+        containers
+            .sort_by_key(|(service, _)| state.order.iter().position(|entry| entry == service));
+        for (_, id) in containers.into_iter().rev() {
+            runtime::stop_graceful(root, &id, GRACE)?;
+            runtime::remove_owned(root, &id, name)?;
+        }
+        for network in runtime::network_infos(root)? {
+            if network.metadata.owner.as_deref() == Some(name) {
+                runtime::network_rm_owned(root, &network.name, name)?;
+            }
+        }
+        if volumes {
+            for volume in runtime::volume_infos(root)? {
+                if volume.metadata.owner.as_deref() == Some(name) {
+                    runtime::volume_rm_owned(root, &volume.name, name)?;
+                }
+            }
+        }
+        lock.save(&Self::default())
+    }
+
+    fn containers(root: &Path, name: &str) -> Result<Vec<(String, String)>> {
+        Ok(Self::owned_services(root, name)?
+            .into_iter()
+            .map(|(service, view)| (service, view.id))
+            .collect())
+    }
+
+    fn owned_services(root: &Path, name: &str) -> Result<Vec<(String, runtime::ContainerView)>> {
+        Ok(runtime::container_views(root)?
+            .into_iter()
+            .filter_map(|view| {
+                if view.launch.metadata.owner.as_deref() != Some(name) {
+                    return None;
+                }
+                let service = view
+                    .launch
+                    .metadata
+                    .labels
+                    .get("com.docker.compose.service")?;
+                Some((service.clone(), view))
+            })
+            .collect())
+    }
+
+    fn logs(root: &Path, name: &str, follow: bool, services: &[String]) -> Result<()> {
+        let _signals = if follow {
+            Some(Signals::install()?)
+        } else {
+            None
+        };
+        let mut sessions = Vec::new();
+        for (service, id) in Self::containers(root, name)? {
+            if services.is_empty() || services.contains(&service) {
+                let mode = if follow {
+                    runtime::LogMode::Follow
+                } else {
+                    runtime::LogMode::Snapshot
+                };
+                sessions.push(Session::open(root, &service, &id, mode)?);
+            }
+        }
+        for service in services {
+            ensure!(
+                sessions.iter().any(|s| s.service == *service),
+                "unknown Compose service {service}"
+            );
+        }
+        stream(&mut sessions, follow)
+    }
+}
+
+struct Session {
+    service: String,
+    reader: runtime::LogReader,
+    line_start: [bool; 2],
+    done: bool,
+}
+
+impl Session {
+    fn open(root: &Path, service: &str, id: &str, mode: runtime::LogMode) -> Result<Self> {
+        Ok(Self {
+            service: service.to_owned(),
+            reader: runtime::log_reader(root, id, mode)?,
+            line_start: [true; 2],
+            done: false,
+        })
+    }
+
+    fn write(&mut self, data: &[u8], stderr: bool) -> io::Result<()> {
+        let mut out: Box<dyn Write> = if stderr {
+            Box::new(io::stderr().lock())
+        } else {
+            Box::new(io::stdout().lock())
+        };
+        let line_start = &mut self.line_start[usize::from(stderr)];
+        for part in data.split_inclusive(|&b| b == b'\n') {
+            if *line_start {
+                write!(out, "{}-1 | ", self.service)?;
+            }
+            out.write_all(part)?;
+            *line_start = part.ends_with(b"\n");
+        }
+        out.flush()
+    }
+}
+
+fn stream(sessions: &mut [Session], interruptible: bool) -> Result<()> {
+    while (!interruptible || !INTERRUPTED.load(Ordering::Relaxed))
+        && sessions.iter().any(|session| !session.done)
+    {
+        let mut progress = false;
+        for session in sessions.iter_mut().filter(|session| !session.done) {
+            match session.reader.poll()? {
+                runtime::LogPoll::Chunk(chunk) => {
+                    session.write(&chunk.data, chunk.stderr)?;
+                    progress = true;
+                }
+                runtime::LogPoll::Pending => {}
+                runtime::LogPoll::End => session.done = true,
+            }
+        }
+        if !progress {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+    Ok(())
+}
+
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn interrupted(_: libc::c_int) {
+    INTERRUPTED.store(true, Ordering::Relaxed);
+}
+
+struct Signals(Vec<(libc::c_int, libc::sigaction)>);
+
+impl Signals {
+    fn install() -> Result<Self> {
+        INTERRUPTED.store(false, Ordering::Relaxed);
+        let mut result = Self(Vec::new());
+        for number in [libc::SIGINT, libc::SIGTERM] {
+            // SAFETY: sigaction is a C plain-data structure. Both pointers
+            // refer to live structures and the handler only stores an atomic.
+            unsafe {
+                let mut action: libc::sigaction = std::mem::zeroed();
+                action.sa_sigaction = interrupted as *const () as libc::sighandler_t;
+                libc::sigemptyset(&mut action.sa_mask);
+                let mut old = std::mem::zeroed();
+                if libc::sigaction(number, &action, &mut old) != 0 {
+                    return Err(io::Error::last_os_error().into());
+                }
+                result.0.push((number, old));
+            }
+        }
+        Ok(result)
+    }
+}
+
+impl Drop for Signals {
+    fn drop(&mut self) {
+        for (number, action) in &self.0 {
+            // SAFETY: Restore an action returned by sigaction earlier.
+            unsafe { libc::sigaction(*number, action, std::ptr::null_mut()) };
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct ComposeCli {
+        #[command(flatten)]
+        options: Options,
+    }
+
+    #[test]
+    fn boot_commands_require_an_explicit_project_without_source_options() {
+        for subcommand in ["start", "stop"] {
+            let parse = |args: &[&str]| {
+                ComposeCli::try_parse_from([&["compose", subcommand], args].concat())
+                    .expect("Compose command parses")
+                    .options
+            };
+            assert_eq!(
+                parse(&["-p", "demo"]).saved_project().unwrap(),
+                Some("demo")
+            );
+            for args in [
+                &[][..],
+                &["-p", "../demo"],
+                &["-p", "demo", "-f", "compose.yaml"],
+                &["-p", "demo", "--env-file", "test.env"],
+            ] {
+                assert!(parse(args).saved_project().is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn opening_a_missing_saved_project_does_not_create_it() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        assert!(ProjectLock::open(root.path(), "demo", false).is_err());
+        assert!(!root.path().join("compose").exists());
+        Ok(())
+    }
+}

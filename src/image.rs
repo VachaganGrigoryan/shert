@@ -160,6 +160,27 @@ pub struct Image {
     reference: String,
 }
 
+impl Image {
+    pub fn config_digest(&self) -> &str {
+        &self.manifest.config.digest
+    }
+
+    pub fn platform(&self) -> (&str, &str) {
+        (
+            "freebsd",
+            if cfg!(target_arch = "aarch64") {
+                "arm64"
+            } else {
+                "amd64"
+            },
+        )
+    }
+
+    pub fn diff_ids(&self) -> &[String] {
+        &self.rootfs.diff_ids
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct RefRecord {
     #[serde(default)]

@@ -7,7 +7,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 
 use super::network::{self, Network};
-use super::{check_private, create_private, lock_file, random_id};
+use super::{ResourceMetadata, check_private, create_private, lock_file, random_id};
 use crate::image::sha256;
 
 const HOST_STORE: &str = "/var/db/shert-networks";
@@ -130,6 +130,41 @@ pub(super) struct NetworkSpec {
     prefix: u8,
     ipv6: Ipv6Addr,
     routed: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    id: String,
+    #[serde(default, skip_serializing_if = "resource_metadata_empty")]
+    metadata: ResourceMetadata,
+}
+
+fn resource_metadata_empty(metadata: &ResourceMetadata) -> bool {
+    *metadata == ResourceMetadata::default()
+}
+
+#[derive(Debug)]
+pub struct NetworkInfo {
+    pub name: String,
+    pub id: String,
+    pub subnet: Ipv4Addr,
+    pub prefix: u8,
+    pub ipv6: Ipv6Addr,
+    pub metadata: ResourceMetadata,
+}
+
+impl From<NetworkSpec> for NetworkInfo {
+    fn from(spec: NetworkSpec) -> Self {
+        Self {
+            name: spec.name,
+            id: if spec.id.is_empty() {
+                spec.key
+            } else {
+                spec.id
+            },
+            subnet: spec.subnet,
+            prefix: spec.prefix,
+            ipv6: spec.ipv6,
+            metadata: spec.metadata,
+        }
+    }
 }
 
 fn prefix4(input: &str) -> Result<(Ipv4Addr, u8)> {
@@ -215,16 +250,41 @@ fn records<T: serde::de::DeserializeOwned>(dir: &Path, kind: &str) -> Result<Vec
 }
 
 pub fn network_create(root: &Path, name: &str, subnet: &str, ipv6: Option<&str>) -> Result<()> {
+    create_network(
+        root,
+        name,
+        Some(subnet),
+        ipv6,
+        ResourceMetadata::default(),
+        false,
+    )?;
+    Ok(())
+}
+
+pub fn network_create_with(
+    root: &Path,
+    name: &str,
+    subnet: Option<&str>,
+    ipv6: Option<&str>,
+    metadata: ResourceMetadata,
+) -> Result<NetworkInfo> {
+    create_network(root, name, subnet, ipv6, metadata, true)
+}
+
+fn create_network(
+    root: &Path,
+    name: &str,
+    subnet: Option<&str>,
+    ipv6: Option<&str>,
+    metadata: ResourceMetadata,
+    reuse: bool,
+) -> Result<NetworkInfo> {
     validate_name(name)?;
     ensure!(
         !matches!(name, "none" | "bridge"),
         "reserved network {name}"
     );
-    let (subnet, prefix) = prefix4(subnet)?;
-    ensure!(
-        u32::from(subnet) >> 16 != u32::from(network::GATEWAY) >> 16,
-        "subnet overlaps the built-in bridge"
-    );
+    let range = subnet.map(prefix4).transpose()?;
     let routed = ipv6.is_some();
     let id = key(root, name);
     let ipv6 = match ipv6 {
@@ -238,34 +298,66 @@ pub fn network_create(root: &Path, name: &str, subnet: &str, ipv6: Option<&str>)
     let dir = host_dir()?;
     let _lock = lock_file(&dir.join("lock"))?;
     let path = format!("network-{id}");
-    ensure!(!dir.join(&path).try_exists()?, "network {name} exists");
-    for existing in records::<NetworkSpec>(&dir, "network-")? {
-        let mask = u32::MAX << (32 - prefix.min(existing.prefix));
+    if dir.join(&path).try_exists()? {
+        let existing = spec(&dir, root, name)?;
         ensure!(
-            u32::from(subnet) & mask != u32::from(existing.subnet) & mask,
-            "IPv4 subnet overlaps {}",
-            existing.name
+            reuse
+                && existing.metadata == metadata
+                && range.is_none_or(|range| range == (existing.subnet, existing.prefix))
+                && existing.routed == routed
+                && (!routed || ipv6 == existing.ipv6),
+            "network {name} exists with incompatible ownership or settings"
         );
+        return Ok(existing.into());
+    }
+    let networks = records::<NetworkSpec>(&dir, "network-")?;
+    for existing in &networks {
         ensure!(
             ipv6 != existing.ipv6,
             "IPv6 subnet overlaps {}",
             existing.name
         );
     }
-    check_host_routes(subnet, prefix, ipv6, None)?;
-    save(
-        &dir,
-        &path,
-        &NetworkSpec {
-            name: name.into(),
-            key: id,
-            store: root.into(),
-            subnet,
-            prefix,
-            ipv6,
-            routed,
-        },
-    )
+    let routes = host_routes()?;
+    let check = |subnet: Ipv4Addr, prefix: u8| -> Result<()> {
+        ensure!(
+            u32::from(subnet) >> 16 != u32::from(network::GATEWAY) >> 16,
+            "subnet overlaps the built-in bridge"
+        );
+        for existing in &networks {
+            let mask = u32::MAX << (32 - prefix.min(existing.prefix));
+            ensure!(
+                u32::from(subnet) & mask != u32::from(existing.subnet) & mask,
+                "IPv4 subnet overlaps {}",
+                existing.name
+            );
+        }
+        check_routes(&routes, subnet, prefix, ipv6, None)
+    };
+    let (subnet, prefix) = match range {
+        Some((subnet, prefix)) => {
+            check(subnet, prefix)?;
+            (subnet, prefix)
+        }
+        None => (28..32)
+            .flat_map(|second| (0..=255).map(move |third| Ipv4Addr::new(172, second, third, 0)))
+            .find(|subnet| check(*subnet, 24).is_ok())
+            .map(|subnet| (subnet, 24))
+            .context("no available subnet in 172.28.0.0/14")?,
+    };
+    let network = NetworkSpec {
+        name: name.into(),
+        key: id,
+        store: root.into(),
+        subnet,
+        prefix,
+        ipv6,
+        routed,
+        id: random_id()?,
+        metadata,
+    };
+    save(&dir, &path, &network)?;
+    Ok(network.into())
 }
 
 fn spec(dir: &Path, root: &Path, name: &str) -> Result<NetworkSpec> {
@@ -279,6 +371,8 @@ fn spec(dir: &Path, root: &Path, name: &str) -> Result<NetworkSpec> {
             prefix: 16,
             ipv6: "fd73:6865:7274:1::".parse()?,
             routed: false,
+            id: String::new(),
+            metadata: ResourceMetadata::default(),
         });
     }
     serde_json::from_reader(
@@ -289,6 +383,10 @@ fn spec(dir: &Path, root: &Path, name: &str) -> Result<NetworkSpec> {
 }
 
 pub fn network_ls(root: &Path) -> Result<serde_json::Value> {
+    Ok(serde_json::to_value(network_specs(root)?)?)
+}
+
+fn network_specs(root: &Path) -> Result<Vec<NetworkSpec>> {
     let dir = host_dir()?;
     let _lock = lock_file(&dir.join("lock"))?;
     let mut items = vec![spec(&dir, root, "bridge")?];
@@ -298,7 +396,36 @@ pub fn network_ls(root: &Path) -> Result<serde_json::Value> {
             .filter(|n| n.store == root),
     );
     items.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(serde_json::to_value(items)?)
+    Ok(items)
+}
+
+pub fn network_infos(root: &Path) -> Result<Vec<NetworkInfo>> {
+    Ok(network_specs(root)?
+        .into_iter()
+        .map(NetworkInfo::from)
+        .collect())
+}
+
+pub fn network_info(root: &Path, name_or_id: &str) -> Result<NetworkInfo> {
+    ensure!(!name_or_id.is_empty(), "network name or ID is empty");
+    let items = network_infos(root)?;
+    if let Some(by_name) = items.iter().position(|network| network.name == name_or_id) {
+        return Ok(items
+            .into_iter()
+            .nth(by_name)
+            .expect("position from the same list"));
+    }
+    let mut matches = items
+        .into_iter()
+        .filter(|network| network.id.starts_with(name_or_id));
+    let info = matches
+        .next()
+        .with_context(|| format!("network {name_or_id} not found"))?;
+    ensure!(
+        matches.next().is_none(),
+        "ambiguous network ID {name_or_id}"
+    );
+    Ok(info)
 }
 
 pub fn network_inspect(root: &Path, name: &str) -> Result<serde_json::Value> {
@@ -308,6 +435,14 @@ pub fn network_inspect(root: &Path, name: &str) -> Result<serde_json::Value> {
 }
 
 pub fn network_rm(root: &Path, name: &str) -> Result<()> {
+    remove_network(root, name, None)
+}
+
+pub fn network_rm_owned(root: &Path, name: &str, owner: &str) -> Result<()> {
+    remove_network(root, name, Some(owner))
+}
+
+fn remove_network(root: &Path, name: &str, owner: Option<&str>) -> Result<()> {
     ensure!(
         !matches!(name, "none" | "bridge"),
         "cannot remove built-in network {name}"
@@ -316,6 +451,10 @@ pub fn network_rm(root: &Path, name: &str) -> Result<()> {
     // Global lock precedes the store lock in network create and network rm.
     let _lock = lock_file(&dir.join("lock"))?;
     let network = spec(&dir, root, name)?;
+    ensure!(
+        owner.is_none() || network.metadata.owner.as_deref() == owner,
+        "network {name} belongs to another owner"
+    );
     ensure!(
         !super::network_referenced(root, name)?,
         "network {name} is referenced by a container"
@@ -346,6 +485,17 @@ pub(super) struct Lease {
     pubs: Vec<Port>,
     #[serde(default)]
     hostname: Option<String>,
+    #[serde(default)]
+    aliases: Vec<String>,
+}
+
+impl Lease {
+    fn dns_names(&self) -> impl Iterator<Item = &str> {
+        self.hostname
+            .iter()
+            .chain(&self.aliases)
+            .map(String::as_str)
+    }
 }
 
 fn lease_path(token: &str) -> String {
@@ -359,6 +509,7 @@ pub(super) fn lease(
     ports: &[Port],
     legacy: &std::collections::HashSet<Ipv4Addr>,
     hostname: Option<&str>,
+    aliases: &[String],
 ) -> Result<Lease> {
     let dir = host_dir()?;
     let _lock = lock_file(&dir.join("lock"))?;
@@ -367,9 +518,22 @@ pub(super) fn lease(
     let hostname = hostname
         .filter(|name| dns_label(name))
         .map(str::to_ascii_lowercase);
+    let mut aliases = aliases
+        .iter()
+        .map(|alias| {
+            ensure!(dns_label(alias), "invalid network alias {alias:?}");
+            Ok(alias.to_ascii_lowercase())
+        })
+        .collect::<Result<Vec<_>>>()?;
+    aliases.sort_unstable();
+    aliases.dedup();
+    aliases.retain(|alias| Some(alias) != hostname.as_ref());
     for live in &active {
         ensure!(
-            hostname.is_none() || live.network != spec.key || hostname != live.hostname,
+            live.network != spec.key
+                || !live.dns_names().any(|name| {
+                    hostname.as_deref() == Some(name) || aliases.iter().any(|alias| alias == name)
+                }),
             "duplicate DNS name on network {name}"
         );
 
@@ -410,6 +574,7 @@ pub(super) fn lease(
         label: format!("sh{}", random_id()?),
         pubs: ports.to_vec(),
         hostname,
+        aliases,
     };
     ensure!(
         !dir.join(lease_path(token)).try_exists()?,
@@ -443,15 +608,16 @@ pub(super) fn release(token: &str) -> Result<()> {
     let _lock = lock_file(&dir.join("lock"))?;
     if let Some(lease) = read_lease(token)?
         && lease.network != "bridge"
-        && let Some(name) = &lease.hostname
         && dns_config(&dir, &lease.network).exists()
         && dns_control(&dir, &lease.network, &["status"]).is_ok()
     {
-        dns_control(
-            &dir,
-            &lease.network,
-            &["local_data_remove", &format!("{name}.shert.")],
-        )?;
+        for name in lease.dns_names() {
+            dns_control(
+                &dir,
+                &lease.network,
+                &["local_data_remove", &format!("{name}.shert.")],
+            )?;
+        }
     }
     match fs::remove_file(dir.join(lease_path(token))) {
         Ok(()) => File::open(dir)?.sync_all()?,
@@ -571,6 +737,14 @@ pub(super) fn configure_bridge(lease: &Lease, lock: &File) -> Result<()> {
         check_host_routes(subnet4, lease.prefix, subnet6, Some(bridge))?;
     }
     let interfaces = command(IFCONFIG, &[bridge])?;
+    let group = bridge_group(lease);
+    if !interfaces.lines().any(|line| {
+        line.trim_start()
+            .strip_prefix("groups:")
+            .is_some_and(|groups| groups.split_whitespace().any(|item| item == group))
+    }) {
+        set(&[bridge, "group", &group])?;
+    }
     if !has_address(&interfaces, lease.gateway.into()) {
         set(&[
             bridge,
@@ -649,10 +823,21 @@ fn wait_ipv6(jail: Option<&str>, interface: &str, address: Ipv6Addr) -> Result<(
 pub(super) fn attach(lease: &Lease, host_epair: &str, lock: &File) -> Result<()> {
     locked_command(
         IFCONFIG,
+        &[host_epair, "group", &bridge_group(lease)],
+        Some(lock),
+    )?;
+    locked_command(
+        IFCONFIG,
         &[&lease.bridge, "addm", host_epair, "up"],
         Some(lock),
     )?;
     Ok(())
+}
+
+fn bridge_group(lease: &Lease) -> String {
+    // PF can filter on the ingress bridge member, the bridge, or both.
+    // Include only this network's host interfaces and use a valid group suffix.
+    format!("{}m", lease.bridge)
 }
 
 pub(super) fn configure_jail(lease: &Lease, jail: &str, epair: &str, lock: &File) -> Result<()> {
@@ -775,10 +960,20 @@ fn route_destination(value: &str, ipv6: bool) -> Option<(u128, u8)> {
 }
 
 fn check_host_routes(v4: Ipv4Addr, prefix4: u8, v6: Ipv6Addr, own: Option<&str>) -> Result<()> {
-    for (family, ip, prefix) in [
-        ("inet", u128::from(u32::from(v4)) << 96, prefix4),
-        ("inet6", u128::from(v6), 64),
-    ] {
+    check_routes(&host_routes()?, v4, prefix4, v6, own)
+}
+
+struct HostRoute {
+    ipv6: bool,
+    address: u128,
+    prefix: u8,
+    destination: String,
+    interface: String,
+}
+
+fn host_routes() -> Result<Vec<HostRoute>> {
+    let mut routes = Vec::new();
+    for (family, ipv6) in [("inet", false), ("inet6", true)] {
         let mut interface_column = None;
         for line in command("/usr/bin/netstat", &["-rnW", "-f", family])?.lines() {
             let fields: Vec<_> = line.split_whitespace().collect();
@@ -790,24 +985,50 @@ fn check_host_routes(v4: Ipv4Addr, prefix4: u8, v6: Ipv6Addr, own: Option<&str>)
                 continue;
             };
             let destination = fields[0];
-            let Some((addr, other_prefix)) = route_destination(destination, family == "inet6")
-            else {
+            let Some((address, prefix)) = route_destination(destination, ipv6) else {
                 continue;
             };
-            if other_prefix == 0 || own == Some(*interface) {
-                continue;
+            if prefix != 0 {
+                routes.push(HostRoute {
+                    ipv6,
+                    address,
+                    prefix,
+                    destination: destination.into(),
+                    interface: (*interface).into(),
+                });
             }
-            // FreeBSD also publishes a host route through lo0 for the bridge gateway.
-            let gateway = ip + if family == "inet" { 1 << 96 } else { 1 };
-            if own.is_some() && *interface == "lo0" && addr == gateway {
-                continue;
-            }
-            let host_bits = 128 - prefix.min(other_prefix);
-            ensure!(
-                ip >> host_bits != addr >> host_bits,
-                "network overlaps host route {destination} on {interface}"
-            );
         }
+    }
+    Ok(routes)
+}
+
+fn check_routes(
+    routes: &[HostRoute],
+    v4: Ipv4Addr,
+    prefix4: u8,
+    v6: Ipv6Addr,
+    own: Option<&str>,
+) -> Result<()> {
+    for route in routes {
+        if own == Some(route.interface.as_str()) {
+            continue;
+        }
+        let (ip, prefix, offset) = if route.ipv6 {
+            (u128::from(v6), 64, 1)
+        } else {
+            (u128::from(u32::from(v4)) << 96, prefix4, 1 << 96)
+        };
+        // FreeBSD also publishes a host route through lo0 for the bridge gateway.
+        if own.is_some() && route.interface == "lo0" && route.address == ip + offset {
+            continue;
+        }
+        let host_bits = 128 - prefix.min(route.prefix);
+        ensure!(
+            ip >> host_bits != route.address >> host_bits,
+            "network overlaps host route {} on {}",
+            route.destination,
+            route.interface
+        );
     }
     Ok(())
 }
@@ -815,9 +1036,7 @@ fn check_host_routes(v4: Ipv4Addr, prefix4: u8, v6: Ipv6Addr, own: Option<&str>)
 pub(super) fn enable(lease: &Lease, lock: &File) -> Result<super::relay::Relay> {
     let filter = command(PFCTL, &["-sr"])?;
     ensure!(
-        filter
-            .lines()
-            .any(|line| line.starts_with("anchor \"shert/*\"")),
+        super::network::references_filter_anchor(&filter),
         "managed networking requires the pf filter anchor shert/*"
     );
     let forwarding = command("/sbin/sysctl", &["-n", "net.inet6.ip6.forwarding"])?;
@@ -884,9 +1103,10 @@ pub(super) fn enable(lease: &Lease, lock: &File) -> Result<super::relay::Relay> 
     }
     // Quick scoped rules leave existing unrelated host filtering in place.
     // State created by the publication exceptions above permits reply traffic.
+    let group = bridge_group(lease);
     rules.push_str(&format!(
-        "block in quick on ! {} inet to {}\nblock in quick on ! {} inet6 to {}\n",
-        lease.bridge, lease.address, lease.bridge, lease.address6
+        "block in quick on ! {group} inet to {}\nblock in quick on ! {group} inet6 to {}\n",
+        lease.address, lease.address6
     ));
     if !lease.routed
         && let Some(egress) = ingress6
@@ -912,7 +1132,7 @@ pub(super) fn start_relay(
     Ok(Some(enable(&lease, lock)?))
 }
 
-fn dns_label(name: &str) -> bool {
+pub(super) fn dns_label(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 63
         && !name.starts_with('-')
@@ -971,10 +1191,11 @@ pub(super) fn dns_server(lease: &Lease) -> Result<Ipv4Addr> {
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
     }
-    for live in records::<Lease>(&dir, "lease-")? {
-        if live.network == lease.network
-            && let Some(name) = live.hostname
-        {
+    for live in records::<Lease>(&dir, "lease-")?
+        .into_iter()
+        .filter(|live| live.network == lease.network)
+    {
+        for name in live.dns_names() {
             for record in [
                 format!("{name}.shert. 0 IN A {}", live.address),
                 format!("{name}.shert. 0 IN AAAA {}", live.address6),

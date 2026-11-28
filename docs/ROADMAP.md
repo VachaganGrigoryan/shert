@@ -2,7 +2,9 @@
 
 ## Current baseline
 
-M1, M2, and the agreed M3 core passed their gates on FreeBSD 15.1 amd64 and arm64. [M3 verification record](M3-VALIDATION.md#verification-record) The [compatibility matrix](COMPATIBILITY.md) records planned behavior and the evidence required to claim support. The [README](../README.md) shows the intended build workflows.
+M1–M4 passed on FreeBSD 15.1 `amd64` and `arm64`. Each guest ran all four gates with the same release binary pair. The commands, exit statuses, and binary digests are in `artifacts/m4/freebsd-{arm64,amd64}/final-gates.log`. [M4 verification record](M4-VALIDATION.md#verification-record)
+
+M4.1 passed the FreeBSD package and boot integration gates on both architectures. M4.2 is next and expands local builds and native Compose before M5. Installation instructions, examples, and release notes lead with `shert`, `Shertfile`, and `shert compose`. [M4.1 verification record](M4.1-VALIDATION.md#verification-record) · [Compatibility matrix](COMPATIBILITY.md) · [Build workflows](../README.md)
 
 FreeBSD 15.1 on `amd64` and `arm64` is the initial validation target. FreeBSD provides jails, VNET networking, and official OCI images for both architectures. Podman, Buildah, and `ocijail` provide reference implementations for comparison with Shert. [FreeBSD Handbook](https://docs.freebsd.org/en/books/handbook/containers/) · [OCI FreeBSD runtime configuration](https://github.com/opencontainers/runtime-spec/blob/v1.3.0/config-freebsd.md)
 
@@ -25,5 +27,51 @@ FreeBSD 15.1 on `amd64` and `arm64` is the initial validation target. FreeBSD pr
 
 ## M4 Compose and client compatibility
 
-- Support `compose.yaml` and legacy Compose filenames. Check normalized `config` output against Docker Compose. Validate `up`, `logs`, and `down` with a two-service fixture covering service connectivity, shared network teardown, and volume persistence. [Compose Specification](https://compose-spec.github.io/compose-spec/spec.html)
-- Track Engine API compatibility by version and endpoint. Verify version negotiation, representative lifecycle calls, and streaming behavior with unmodified Docker clients before documenting a version as supported. [Docker Engine API](https://docs.docker.com/reference/api/engine/)
+- The native Compose and client compatibility gate passed on FreeBSD 15.1 amd64 and arm64. It covers normalized configuration, native builds, service discovery, foreground and detached sessions, live logs, and volume persistence. The FreeBSD Docker Compose port runs the prebuilt-image workflow over Shert's socket. [M4 verification record](M4-VALIDATION.md#verification-record)
+- The tested Docker Engine API v1.44 workflows cover version negotiation, representative lifecycle calls, and streaming through the Docker CLI, Compose, and Moby Go SDK. [Endpoint matrix](M4-VALIDATION.md#engine-api-contract)
+
+## M4.1 FreeBSD installation and host integration
+
+**Verified.** FreeBSD packages, host diagnostics, and boot-managed Compose passed the M4.1 gate on `amd64` and `arm64`. The installed pairs also passed M1–M4. [M4.1 verification record](M4.1-VALIDATION.md#verification-record)
+
+1. **Package both binaries.** Produce packages for FreeBSD 15.1 `amd64` and `arm64` that install `shert` and `shert-frontend` in `/usr/local/bin`. Keep discovery of `shert-dockerfile` for existing installations. Preserve image stores, project records, and volume data across installation, upgrade, and package removal. [FreeBSD package documentation](https://docs.freebsd.org/en/books/handbook/ports/)
+2. **Diagnose host readiness.** Add read-only `shert doctor` checks for frontend discovery, jail prerequisites, and store permissions. With `--network bridge`, also check forwarding, VNET, and PF anchors. Identify the missing prerequisite and the action the administrator can take for each failure.
+3. **Manage prepared projects with `rc.d`.** Add the opt-in `service shert_projects` and an explicit project list in `rc.conf`. Use `shert compose -p PROJECT start` and `shert compose -p PROJECT stop` to control saved, prepared launches. Start from existing local images at boot. Stop gracefully at shutdown and retain project records and volumes. [FreeBSD rc.d guidance](https://docs.freebsd.org/en/articles/rc-scripting/)
+4. **Gate on both architectures.** On fresh FreeBSD 15.1 guests, use `pkg add`, invoke `shert` and exercise frontend discovery from another directory, and check readiness diagnostics with prerequisites present and missing. Upgrade an existing M4 store and verify its images and volume data. Reboot with one project enabled and another unlisted. Verify only the enabled project starts and its data persists. Check that package removal preserves the store and that teardown restores the starting jail, mount, network, and PF inventories, including dying jails reported by `jls -d`.
+
+## M4.2 Native build and Compose compatibility
+
+**Planned.** Extend local builds and native Compose on the M4.1 packaged installation.
+
+1. **Expand the build contract.** Support local `COPY --chmod`, numeric `COPY --chown`, `SHELL`, and image `HEALTHCHECK`. Complete targeted tests of the existing `ENTRYPOINT`, `USER`, `EXPOSE`, and `LABEL` implementations. In native Compose, discover a lone `Shertfile`. Keep `Dockerfile` precedence when both files exist, and honor an explicitly selected build file first. [Dockerfile reference](https://docs.docker.com/reference/dockerfile/)
+2. **Operate and monitor services.** Add native `shert compose ps` and `exec`, profile selection, and `depends_on` with `condition: service_healthy`. Wait for the dependency in both `up` and boot-managed `start`, and surface a diagnostic if it fails to become healthy. Report health in `ps` and propagate the workload's exit status from `exec`. [Compose service specification](https://docs.docker.com/reference/compose-file/services/)
+3. **Gate on both architectures.** On FreeBSD 15.1 `amd64` and `arm64`, build and run a native stack from a `Shertfile`. Exercise file selection, delayed and failing health checks, inactive profiles, service recreation, `ps`, and `exec`. Reboot a boot-managed project and verify dependency ordering and volume persistence. Rerun M1–M4 with the matching release binaries, including the existing stock-client workflow with preloaded native images.
+
+### FreeBSD follow-ups after M4.2
+
+These items can proceed alongside M5 once M4.2 passes.
+
+- **Build and Compose coverage.** Evaluate `ADD`, remote contexts, additional `COPY` options, parser directives, heredocs, build secrets and SSH mounts, additional cache and export options, and legacy `MAINTAINER`. Cover `ONBUILD`, `STOPSIGNAL`, and image-declared `VOLUME` individually. Expand Compose to includes, service scaling, and multi-network attachment.
+- **FreeBSD runtime and host tooling.** Evaluate restart policies, resource accounting and limits, rootless operation, broader jail networking, and native `shert info`, `stats`, `events`, and `system` maintenance commands. Track Linux binary compatibility on FreeBSD as its own feasibility study. M6 covers native Linux hosts.
+- **External client compatibility.** Evaluate registry pulls and recreation after configuration changes through the Docker API socket, engine-side builds, bidirectional TTY, and remote transport. Publish digest-pinned FreeBSD images for the compatibility catalog once the registry and release workflow are ready. Docker Desktop, Swarm, Docker plugins, and Buildx drivers require separate designs and client fixtures before scheduling.
+
+## M5 Native macOS
+
+**Planned.** Apple Silicon macOS is the next target. The macOS backend will run `darwin/arm64` Mach-O workloads directly on the host's XNU kernel. Images will carry the workload and its dependencies and use the host's macOS system libraries.
+
+1. **Separate the runtime from the shared engine.** Start from the verified FreeBSD M4.2 baseline. Make the target OS and architecture explicit in image selection, build output, and cache keys. Put create, start, exec, wait, stop, and recovery behind a runtime interface. Share the CLI, OCI store, registry client, Dockerfile parser, and Compose frontend across backends. Rerun the FreeBSD gates through M4.2 on `amd64` and `arm64` after moving the jail implementation behind that interface.
+2. **Run a Darwin image end to end.** Load a local `darwin/arm64` OCI archive containing a small Mach-O fixture. Run `shert run --rm hello-darwin` on an Apple Silicon Mac and verify that the fixture reports `Darwin` and `arm64`, that stdout and stderr reach the terminal, and that Shert returns the workload's exit code. Use a separate named container to verify `inspect`, `logs`, `exec`, `stop`, and removal. Build the same fixture source for FreeBSD and run it in a jail.
+3. **Verify isolation and cleanup.** Use the deprecated `sandbox-exec` launcher to prototype a Seatbelt policy per container with scoped filesystem access and `--network none`. Run two instances and verify that each can write its own state, that reads of the other instance's state and a host test file are denied, and that direct TCP connections are blocked. Apply the same policy to `exec` and verify that a sandbox setup failure aborts launch. Exercise failed starts, interrupted cleanup, and a descendant that creates a new session. Evaluate a signed App Sandbox helper against those same checks before claiming supported distribution. [Apple App Sandbox](https://developer.apple.com/documentation/security/discovering-and-diagnosing-app-sandbox-violations)
+4. **Build and run a local service.** Build the fixture from a `Shertfile` using `FROM scratch`, `COPY`, and `CMD`, then verify a sandboxed `RUN` step. Confirm named-volume data survives container removal and recreation. Publish a service on Mac localhost through a Shert-owned relay to the workload's Unix socket. Exercise `compose up`, `logs`, and `down` with the capabilities verified on macOS.
+
+## M6 Native Linux
+
+**Planned.** Run a standard `linux/amd64` OCI image on a Linux host using `runc` for low-level isolation. Verify image selection, lifecycle, logs, exit status, and cleanup before expanding to `arm64`, rootless execution, and published ports. [runc](https://github.com/opencontainers/runc)
+
+## M7 Native Windows
+
+**Planned.** Run a matching Nano Server image on Windows Server 2025 `amd64` using process isolation through Microsoft's `hcsshim`. Verify native layer preparation, lifecycle, logs, exit status, and cleanup on that host and image pair. [Microsoft hcsshim](https://github.com/microsoft/hcsshim) · [Windows host and image compatibility](https://learn.microsoft.com/en-us/virtualization/windowscontainers/deploy-containers/version-compatibility)
+
+## Native platform verification
+
+Run each release gate on its target operating system before marking the platform verified. Record the host OS build, architecture, tested binary hashes, exact commands, exit statuses, and artifact paths. Link the evidence from the compatibility matrix. [Compatibility matrix](COMPATIBILITY.md)

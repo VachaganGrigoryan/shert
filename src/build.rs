@@ -117,8 +117,30 @@ struct Stage {
 }
 
 fn frontend(request: Request<'_>) -> Result<Response> {
-    let helper = std::env::current_exe()?.with_file_name("shert-dockerfile");
-    let mut child = Command::new(&helper)
+    call_frontend(&crate::frontend::resolve()?, request)
+}
+
+pub(crate) fn check_frontend(helper: &Path) -> Result<()> {
+    let platform = format!("freebsd/{}", image::architecture()?);
+    let parsed = call_frontend(
+        helper,
+        Request {
+            version: PROTOCOL,
+            operation: "parse",
+            recipe: "FROM scratch\n",
+            platform: &platform,
+            ..Request::default()
+        },
+    )?;
+    ensure!(
+        parsed.stages.len() == 1 && parsed.stages[0].base == "scratch",
+        "unexpected frontend parse response"
+    );
+    Ok(())
+}
+
+fn call_frontend(helper: &Path, request: Request<'_>) -> Result<Response> {
+    let mut child = Command::new(helper)
         .env_clear()
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

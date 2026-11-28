@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     fs::{self, DirBuilder, File, OpenOptions, TryLockError},
     io::{self, Read, Write},
     net::Ipv4Addr,
@@ -12,22 +12,41 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(crate) mod doctor;
 mod host;
 mod launch;
 mod lifecycle;
 mod managed;
 mod network;
 mod relay;
+mod streams;
 mod volume;
 
 pub use launch::jail_launch;
 pub use lifecycle::{
-    Launch, PreparedContainer, attach, create, exec, kill, prepare_run, ps, restart, start,
-    supervise, wait,
+    ContainerView, Launch, LaunchMetadata, PreparedContainer, attach, container_view,
+    container_views, create, exec, kill, prepare_run, ps, restart, spawn_exec, start,
+    stop_graceful, supervise, validate_launch, wait,
 };
-pub use managed::{network_create, network_inspect, network_ls, network_rm, network_selection};
+pub(crate) use lifecycle::{start_generation, stop_graceful_generation};
+pub use managed::{
+    NetworkInfo, network_create, network_create_with, network_info, network_infos, network_inspect,
+    network_ls, network_rm, network_rm_owned, network_selection,
+};
 pub use network::Network;
-pub use volume::{MountSpec, volume_create, volume_inspect, volume_ls, volume_rm};
+pub use streams::{LogMode, LogPoll, LogReader, event_cursor, events_after, log_reader};
+pub use volume::{
+    MountSpec, VolumeInfo, validate_mounts, volume_create, volume_create_with, volume_info,
+    volume_infos, volume_inspect, volume_ls, volume_rm, volume_rm_owned,
+};
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ResourceMetadata {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub labels: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+}
 
 pub fn mount_source_active(source: &Path) -> Result<bool> {
     Ok(host::mounts_in(Path::new("/"))?
@@ -50,7 +69,7 @@ pub enum Kind {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum Status {
+pub enum Status {
     Created,
     Starting,
     Running,
@@ -113,6 +132,14 @@ struct Record {
     temporary_dev: bool,
     #[serde(default)]
     dev_parent_mtime: Option<(i64, i64)>,
+    #[serde(default)]
+    created: Option<u64>,
+    #[serde(default)]
+    started: Option<u64>,
+    #[serde(default)]
+    finished: Option<u64>,
+    #[serde(default)]
+    generation: u64,
 }
 
 impl Record {
@@ -160,6 +187,10 @@ pub struct Instance {
 }
 
 impl Instance {
+    fn store(&self) -> Option<&Path> {
+        self.directory.parent().and_then(Path::parent)
+    }
+
     pub fn new(root: &Path, removable: bool, kind: Kind, network: Network) -> Result<Self> {
         let instances = instances_directory(root)?;
         let _registration = registration_lock(&instances)?;
@@ -197,6 +228,10 @@ impl Instance {
             mounts: Vec::new(),
             temporary_dev: false,
             dev_parent_mtime: None,
+            created: Some(streams::now()),
+            started: None,
+            finished: None,
+            generation: 0,
         }
         .save(&directory)?;
         File::open(&instances)?.sync_all()?;
@@ -250,22 +285,43 @@ impl Instance {
     pub fn finish(self, status: Option<i32>) -> Result<()> {
         self.with_resources(|state, action| {
             cleanup(&self.directory, &self.rootfs, action, state)?;
-            if state.disposable() {
-                erase(&self.directory, &self.id)
-            } else {
-                state.status = if status.is_some() {
-                    Status::Exited
-                } else {
-                    Status::Failed
-                };
-                state.exit_code = status;
-                state.save(&self.directory)
+            if state.kind == Kind::Build {
+                return erase(&self.directory, &self.id);
             }
+            let first_exit = state.finished.is_none();
+            state.status = if status.is_some() {
+                Status::Exited
+            } else {
+                Status::Failed
+            };
+            state.exit_code = status;
+            if first_exit {
+                state.finished = Some(streams::now());
+            }
+            state.save(&self.directory)?;
+            if first_exit && let Some(root) = self.store() {
+                streams::record_event(root, state, "die");
+            }
+            if state.disposable() {
+                erase(&self.directory, &self.id)?;
+                if let Some(root) = self.store() {
+                    streams::record_event(root, state, "destroy");
+                }
+            }
+            Ok(())
         })
     }
 }
 
 pub fn recover(root: &Path) -> Result<()> {
+    recover_matching(root, None)
+}
+
+pub(crate) fn recover_project(root: &Path, project: &str) -> Result<()> {
+    recover_matching(root, Some(project))
+}
+
+fn recover_matching(root: &Path, project: Option<&str>) -> Result<()> {
     let instances = instances_directory(root)?;
     let paths = {
         let _registration = registration_lock(&instances)?;
@@ -275,10 +331,11 @@ pub fn recover(root: &Path) -> Result<()> {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
         let directory = entry.path();
-        let recovered = if name.strip_prefix(".removed-").is_some_and(valid_id) {
+        let recovered = if project.is_none() && name.strip_prefix(".removed-").is_some_and(valid_id)
+        {
             recover_removed(&directory)
         } else if valid_id(name) {
-            recover_instance(&directory, name)
+            recover_instance(&directory, name, project)
         } else {
             continue;
         };
@@ -289,7 +346,7 @@ pub fn recover(root: &Path) -> Result<()> {
     Ok(())
 }
 
-fn recover_instance(directory: &Path, id: &str) -> Result<()> {
+fn recover_instance(directory: &Path, id: &str, project: Option<&str>) -> Result<()> {
     if let Err(error) = check_private(directory) {
         if is_missing(&error) {
             return Ok(());
@@ -297,7 +354,7 @@ fn recover_instance(directory: &Path, id: &str) -> Result<()> {
         return Err(error);
     }
     let Some(owner) = optional_owner(directory)? else {
-        if !directory.try_exists()? {
+        if project.is_some() || !directory.try_exists()? {
             return Ok(());
         }
         ensure!(
@@ -314,36 +371,70 @@ fn recover_instance(directory: &Path, id: &str) -> Result<()> {
         Err(error) if is_missing(&error) && !directory.join(RECORD).try_exists()? => {
             // Registration is finished. No host resource can be created
             // before the initial record is durable.
-            return erase(directory, id);
+            return if project.is_none() {
+                erase(directory, id)
+            } else {
+                Ok(())
+            };
         }
         Err(error) => return Err(error),
     };
     let mut state = match Record::read(directory, id) {
         Ok(state) => state,
-        Err(error) if is_missing(&error) => return erase(directory, id),
+        Err(error) if is_missing(&error) => {
+            return if project.is_none() {
+                erase(directory, id)
+            } else {
+                Ok(())
+            };
+        }
         Err(error) => return Err(error),
     };
+    if let Some(project) = project
+        && (state.kind != Kind::Container
+            || state
+                .launch
+                .as_ref()
+                .and_then(|launch| launch.metadata.owner.as_deref())
+                != Some(project))
+    {
+        return Ok(());
+    }
     let resources_clear = !state.jail_pending
         && matches!(state.devfs, Devfs::Clear)
         && state.network_clear()
         && state.mounts.is_empty()
         && !state.temporary_dev;
+    // M4 timestamps the initial record before unpack. Legacy containers can
+    // have retained history without a launch record or a creation timestamp.
+    let incomplete =
+        state.created.is_some() && state.status == Status::Created && state.launch.is_none();
     if resources_clear
-        && ((state.status == Status::Created && state.launch.is_some() && !state.disposable())
-            || (matches!(
+        && !state.disposable()
+        && ((state.status == Status::Created && state.launch.is_some())
+            || matches!(
                 state.status,
                 Status::Exited | Status::Failed | Status::Interrupted
-            ) && !state.disposable()))
+            ))
     {
         return Ok(());
     }
     cleanup(directory, &directory.join("rootfs"), &action, &mut state)?;
-    if state.disposable() {
-        erase(directory, id)
+    if state.disposable() || incomplete {
+        erase(directory, id)?;
+        if let Some(root) = directory.parent().and_then(Path::parent) {
+            streams::record_event(root, &state, "destroy");
+        }
+        Ok(())
     } else {
         state.status = Status::Interrupted;
         state.exit_code = None;
-        state.save(directory)
+        state.finished = Some(streams::now());
+        state.save(directory)?;
+        if let Some(root) = directory.parent().and_then(Path::parent) {
+            streams::record_event(root, &state, "die");
+        }
+        Ok(())
     }
 }
 
@@ -383,11 +474,18 @@ pub fn logs(root: &Path, id: &str) -> Result<()> {
 }
 
 pub fn stop(root: &Path, id: &str) -> Result<()> {
+    stop_with_generation(root, id, None)
+}
+
+fn stop_with_generation(root: &Path, id: &str, generation: Option<u64>) -> Result<()> {
     let id = lifecycle::resolve_id(root, id)?;
     let id = id.as_str();
     let directory = container_directory(root, id)?;
     let action = action_lock(&directory)?;
     let mut state = container_record(&directory, id)?;
+    if generation.is_some_and(|expected| expected != state.generation) {
+        return Ok(());
+    }
     match state.status {
         Status::Running | Status::Stopping => {
             state.status = Status::Stopping;
@@ -401,10 +499,25 @@ pub fn stop(root: &Path, id: &str) -> Result<()> {
     // The supervisor needs the action lock to publish the final status.
     // Release it before waiting for the owner lock so removal can follow.
     drop(action);
-    lifecycle::await_owner_release(&directory, id)
+    lifecycle::await_owner_release_for(&directory, id, generation)
 }
 
 pub fn remove(root: &Path, id: &str) -> Result<()> {
+    remove_with(root, id, None)
+}
+
+pub fn owner_released(root: &Path, id: &str) -> Result<bool> {
+    let id = lifecycle::resolve_id(root, id)?;
+    let directory = container_directory(root, &id)?;
+    let owner = open_lock(&directory.join(OWNER), false)?;
+    Ok(try_lock(owner)?.is_some())
+}
+
+pub fn remove_owned(root: &Path, id: &str, owner: &str) -> Result<()> {
+    remove_with(root, id, Some(owner))
+}
+
+fn remove_with(root: &Path, id: &str, expected_owner: Option<&str>) -> Result<()> {
     let id = lifecycle::resolve_id(root, id)?;
     let id = id.as_str();
     let directory = container_directory(root, id)?;
@@ -414,8 +527,20 @@ pub fn remove(root: &Path, id: &str) -> Result<()> {
     };
     let action = action_lock(&directory)?;
     let mut state = container_record(&directory, id)?;
+    if let Some(owner) = expected_owner {
+        ensure!(
+            state
+                .launch
+                .as_ref()
+                .and_then(|launch| launch.metadata.owner.as_deref())
+                == Some(owner),
+            "container {id} belongs to another owner"
+        );
+    }
     cleanup(&directory, &directory.join("rootfs"), &action, &mut state)?;
-    erase(&directory, id)
+    erase(&directory, id)?;
+    streams::record_event(root, &state, "destroy");
+    Ok(())
 }
 
 fn prepare(
@@ -492,6 +617,10 @@ fn prepare(
             .launch
             .as_ref()
             .and_then(|launch| launch.name.as_deref()),
+        state
+            .launch
+            .as_ref()
+            .map_or(&[], |launch| &launch.metadata.aliases),
     )?;
     let servers = if name == "bridge" {
         let shared = managed::host_lock()?;
@@ -746,7 +875,12 @@ fn wait_for_payload(
     }
 }
 
-fn copy_output(mut pipe: impl Read, mut log: File, mut output: impl Write) -> io::Result<()> {
+fn copy_output(
+    mut pipe: impl Read,
+    mut log: File,
+    mut output: impl Write,
+    mut record: impl FnMut(&[u8]) -> io::Result<()>,
+) -> io::Result<()> {
     let mut bytes = [0; 16 * 1024];
     let mut copy_error = None;
     let mut forward = true;
@@ -759,7 +893,10 @@ fn copy_output(mut pipe: impl Read, mut log: File, mut output: impl Write) -> io
             };
         }
         if copy_error.is_none() {
-            copy_error = log.write_all(&bytes[..count]).err();
+            copy_error = log
+                .write_all(&bytes[..count])
+                .and_then(|()| record(&bytes[..count]))
+                .err();
         }
         if forward {
             forward = output
@@ -927,12 +1064,19 @@ mod tests {
         let lost = Instance::new(store.path(), false, Kind::Container, Network::None)?;
         let lost_id = lost.id.clone();
         drop(lost);
+        let legacy = Instance::new(store.path(), false, Kind::Container, Network::None)?;
+        let legacy_id = legacy.id.clone();
+        legacy.with_resources(|state, _| {
+            state.created = None;
+            state.save(&legacy.directory)
+        })?;
+        drop(legacy);
 
         recover(store.path())?;
         assert_eq!(inspect(store.path(), &live.id)?["state"], "created");
-        assert_eq!(inspect(store.path(), &lost_id)?["state"], "interrupted");
+        assert_eq!(inspect(store.path(), &legacy_id)?["state"], "interrupted");
         assert!(remove(store.path(), &live.id).is_err());
-        remove(store.path(), &lost_id)?;
+        remove(store.path(), &legacy_id)?;
         assert!(inspect(store.path(), &lost_id).is_err());
 
         let live_id = live.id.clone();

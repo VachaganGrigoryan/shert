@@ -25,6 +25,18 @@ pub struct Launch {
     pub interactive: bool,
     pub tty: bool,
     pub mounts: Vec<MountSpec>,
+    #[serde(default)]
+    pub metadata: LaunchMetadata,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct LaunchMetadata {
+    pub labels: BTreeMap<String, String>,
+    pub owner: Option<String>,
+    pub image_ref: String,
+    pub entrypoint: Vec<String>,
+    pub cmd: Vec<String>,
+    pub aliases: Vec<String>,
 }
 
 pub(super) struct PayloadSpec<'a> {
@@ -87,20 +99,7 @@ pub fn prepare_run(
     launch: Launch,
     unpack: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<PreparedContainer> {
-    validate_payload(&launch.payload())?;
-    volume::validate_mounts(&launch.mounts)?;
-    if let Some(name) = &launch.name {
-        ensure!(
-            !valid_id(name)
-                && !name.is_empty()
-                && name.len() <= 63
-                && name.as_bytes()[0].is_ascii_alphanumeric()
-                && name
-                    .bytes()
-                    .all(|ch| matches!(ch, b'.' | b'_' | b'-') || ch.is_ascii_alphanumeric()),
-            "invalid container name {name:?}"
-        );
-    }
+    validate_launch(&launch)?;
     let _network_lock = managed::reserve_network(root, &network)?;
     let instance = Instance::new(root, auto_remove, Kind::Container, network)?;
     let id = instance.id.clone();
@@ -126,7 +125,9 @@ pub fn prepare_run(
         }
         let mut state = Record::read(&instance.directory, &id)?;
         state.launch = Some(launch.clone());
-        state.save(&instance.directory)
+        state.save(&instance.directory)?;
+        streams::record_event(root, &state, "create");
+        Ok(())
     })();
     if let Err(error) = created {
         return match erase(&instance.directory, &id) {
@@ -139,16 +140,102 @@ pub fn prepare_run(
     Ok(PreparedContainer { instance, launch })
 }
 
+pub fn validate_launch(launch: &Launch) -> Result<()> {
+    validate_payload(&launch.payload())?;
+    volume::validate_mounts(&launch.mounts)?;
+    if let Some(name) = &launch.name {
+        ensure!(
+            !valid_id(name)
+                && !name.is_empty()
+                && name.len() <= 63
+                && name.as_bytes()[0].is_ascii_alphanumeric()
+                && name
+                    .bytes()
+                    .all(|ch| matches!(ch, b'.' | b'_' | b'-') || ch.is_ascii_alphanumeric()),
+            "invalid container name {name:?}"
+        );
+    }
+    for alias in &launch.metadata.aliases {
+        ensure!(managed::dns_label(alias), "invalid network alias {alias:?}");
+    }
+    Ok(())
+}
+
 pub(super) fn resolve_id(root: &Path, name: &str) -> Result<String> {
     if valid_id(name) {
         return Ok(name.to_owned());
     }
     let instances = instances_directory(root)?;
-    records(&instances)?
-        .into_iter()
+    let records = records(&instances)?;
+    if let Some(record) = records
+        .iter()
         .find(|record| record.launch.as_ref().and_then(|l| l.name.as_deref()) == Some(name))
-        .map(|record| record.id)
-        .with_context(|| format!("unknown container {name:?}"))
+    {
+        return Ok(record.id.clone());
+    }
+    if !name.is_empty() && name.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        let mut matches = records
+            .into_iter()
+            .filter(|record| record.id.starts_with(name));
+        if let Some(record) = matches.next() {
+            ensure!(matches.next().is_none(), "ambiguous container ID {name}");
+            return Ok(record.id);
+        }
+    }
+    bail!("unknown container {name:?}")
+}
+
+#[derive(Debug)]
+pub struct ContainerView {
+    pub id: String,
+    pub launch: Launch,
+    pub state: Status,
+    pub exit_code: Option<i32>,
+    pub network: Network,
+    pub ipv4: Option<Ipv4Addr>,
+    pub ipv6: Option<std::net::Ipv6Addr>,
+    pub created: Option<u64>,
+    pub started: Option<u64>,
+    pub finished: Option<u64>,
+    pub generation: u64,
+}
+
+fn view(mut record: Record) -> Result<ContainerView> {
+    let ipv6 = if record.network_lease_pending {
+        managed::read_lease(&record.token)?.map(|lease| lease.address6)
+    } else {
+        None
+    };
+    let launch = record
+        .launch
+        .take()
+        .context("container has no saved launch configuration; recreate it")?;
+    Ok(ContainerView {
+        id: record.id,
+        launch,
+        state: record.status,
+        exit_code: record.exit_code,
+        network: record.requested_network,
+        ipv4: record.address,
+        ipv6,
+        created: record.created,
+        started: record.started,
+        finished: record.finished,
+        generation: record.generation,
+    })
+}
+
+pub fn container_view(root: &Path, id: &str) -> Result<ContainerView> {
+    let id = resolve_id(root, id)?;
+    view(container_record(&container_directory(root, &id)?, &id)?)
+}
+
+pub fn container_views(root: &Path) -> Result<Vec<ContainerView>> {
+    records(&instances_directory(root)?)?
+        .into_iter()
+        .filter(|record| record.launch.is_some())
+        .map(view)
+        .collect()
 }
 
 fn records(instances: &Path) -> Result<Vec<Record>> {
@@ -243,6 +330,20 @@ pub fn start(root: &Path, id: &str, attached: bool) -> Result<i32> {
     start_prepared(instance, launch, attached)
 }
 
+pub(crate) fn start_generation(root: &Path, id: &str) -> Result<u64> {
+    let id = resolve_id(root, id)?;
+    let (instance, launch) = open_instance(root, &id, None)?;
+    // The owner lock survives into the detached supervisor, so no other
+    // start can advance the generation between this read and execution.
+    let generation = container_record(&instance.directory, &id)?
+        .generation
+        .checked_add(1)
+        .context("container generation exhausted")?;
+    let status = start_prepared(instance, launch, false)?;
+    ensure!(status == 0, "start exited with status {status}");
+    Ok(generation)
+}
+
 const OWNER_FD: &str = "SHERT_PRIVATE_OWNER_FD";
 
 fn start_prepared(instance: Instance, launch: Launch, attached: bool) -> Result<i32> {
@@ -308,6 +409,11 @@ fn start_prepared(instance: Instance, launch: Launch, attached: bool) -> Result<
         }
         bail!("container {id} failed to start: {}", stderr.trim());
     }
+    // A socket server keeps its child supervisors for the lifetime of their
+    // workloads. Reap them after exit without waiting in the start request.
+    thread::spawn(move || {
+        let _ = child.wait_with_output();
+    });
     if let Some(logs) = logs {
         return follow(&directory, &id, &launch, logs, Some(stdout));
     }
@@ -379,6 +485,14 @@ pub fn restart(root: &Path, id: &str) -> Result<i32> {
 }
 
 pub(super) fn await_owner_release(directory: &Path, id: &str) -> Result<()> {
+    await_owner_release_for(directory, id, None)
+}
+
+pub(super) fn await_owner_release_for(
+    directory: &Path,
+    id: &str,
+    generation: Option<u64>,
+) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(310);
     loop {
         let Some(owner) = optional_owner(directory)? else {
@@ -390,6 +504,15 @@ pub(super) fn await_owner_release(directory: &Path, id: &str) -> Result<()> {
         };
         if try_lock(owner)?.is_some() {
             return Ok(());
+        }
+        if let Some(expected) = generation {
+            match container_record(directory, id) {
+                Ok(record) if record.generation != expected => return Ok(()),
+                Err(error) if is_missing(&error) => return Ok(()),
+                result => {
+                    result?;
+                }
+            }
         }
         ensure!(Instant::now() < deadline, "container {id} did not stop");
         thread::sleep(Duration::from_millis(20));
@@ -406,8 +529,16 @@ enum Request {
 }
 
 fn request(directory: &Path, request: Request, timeout: Option<Duration>) -> Result<String> {
-    let mut stream = UnixStream::connect(directory.join(CONTROL))
+    let stream = UnixStream::connect(directory.join(CONTROL))
         .context("connect to live container supervisor")?;
+    request_on_stream(stream, request, timeout)
+}
+
+fn request_on_stream(
+    mut stream: UnixStream,
+    request: Request,
+    timeout: Option<Duration>,
+) -> Result<String> {
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
     stream.set_read_timeout(timeout)?;
     serde_json::to_writer(&mut stream, &request)?;
@@ -457,6 +588,95 @@ pub fn wait(root: &Path, id: &str) -> Result<i32> {
     Ok(status)
 }
 
+pub fn stop_graceful(root: &Path, id: &str, grace: Duration) -> Result<()> {
+    stop_graceful_checked(root, id, grace, None)
+}
+
+pub(crate) fn stop_graceful_generation(
+    root: &Path,
+    id: &str,
+    grace: Duration,
+    generation: u64,
+) -> Result<()> {
+    stop_graceful_checked(root, id, grace, Some(generation))
+}
+
+fn signal_generation(directory: &Path, id: &str, generation: u64, signal: i32) -> Result<bool> {
+    let stream = {
+        let _action = action_lock(directory)?;
+        let state = container_record(directory, id)?;
+        if state.generation != generation || state.status != Status::Running {
+            return Ok(false);
+        }
+        // Connect while a new generation cannot replace the supervisor
+        // socket, then let the old supervisor finish cleanup while we wait.
+        UnixStream::connect(directory.join(CONTROL))
+            .context("connect to live container supervisor")?
+    };
+    request_on_stream(
+        stream,
+        Request::Signal(signal),
+        Some(Duration::from_secs(5)),
+    )?;
+    Ok(true)
+}
+
+fn stop_graceful_checked(
+    root: &Path,
+    id: &str,
+    grace: Duration,
+    expected: Option<u64>,
+) -> Result<()> {
+    let id = resolve_id(root, id)?;
+    let directory = container_directory(root, &id)?;
+    let initial = {
+        let _action = action_lock(&directory)?;
+        container_record(&directory, &id)?
+    };
+    if expected.is_some_and(|generation| generation != initial.generation)
+        || !matches!(initial.status, Status::Running | Status::Stopping)
+    {
+        return Ok(());
+    }
+    let current = || container_record(&directory, &id);
+    let active = |record: &Record| {
+        record.generation == initial.generation
+            && matches!(record.status, Status::Running | Status::Stopping)
+    };
+    let starting = Instant::now();
+    if initial.status == Status::Running {
+        let signal = if grace.is_zero() {
+            libc::SIGKILL
+        } else {
+            libc::SIGTERM
+        };
+        if let Err(error) = signal_generation(&directory, &id, initial.generation, signal)
+            && active(&current()?)
+        {
+            return Err(error);
+        }
+    }
+    while active(&current()?) {
+        if starting.elapsed() >= grace {
+            if !grace.is_zero() {
+                let result = signal_generation(&directory, &id, initial.generation, libc::SIGKILL);
+                if !matches!(result, Ok(true)) && active(&current()?) {
+                    stop_with_generation(root, &id, Some(initial.generation))?;
+                }
+            }
+            break;
+        }
+        thread::sleep(Duration::from_millis(30));
+    }
+    await_owner_release_for(&directory, &id, Some(initial.generation))?;
+    let _action = action_lock(&directory)?;
+    let state = current()?;
+    if state.generation == initial.generation {
+        streams::record_event(root, &state, "stop");
+    }
+    Ok(())
+}
+
 fn validate_payload(spec: &PayloadSpec<'_>) -> Result<()> {
     ensure!(
         spec.command.first().is_some_and(|cmd| !cmd.is_empty()),
@@ -490,7 +710,7 @@ pub(super) fn execute_instance(
 ) -> Result<i32> {
     validate_payload(&spec)?;
     let signals = host::Signals::install()?;
-    let (mut child, stdout_file, stderr_file, mut terminal, control, relay) = {
+    let (mut child, stdout_file, stderr_file, mut terminal, control, relay, recorder, generation) = {
         let action = action_lock(&instance.directory)?;
         let mut state = Record::read(&instance.directory, &instance.id)?;
         ensure!(
@@ -502,9 +722,19 @@ pub(super) fn execute_instance(
         );
         state.status = Status::Starting;
         state.exit_code = None;
+        if state.kind == Kind::Container {
+            state.generation += 1;
+            state.started = None;
+            state.finished = None;
+        }
         state.save(&instance.directory)?;
         let stdout_file = append_log(&instance.directory, STDOUT_LOG)?;
         let stderr_file = append_log(&instance.directory, STDERR_LOG)?;
+        let recorder = if state.kind == Kind::Container {
+            Some(streams::open_recorder(&instance.directory)?)
+        } else {
+            None
+        };
         prepare(
             &instance.directory,
             &instance.rootfs,
@@ -551,8 +781,23 @@ pub(super) fn execute_instance(
             stdio,
         )?;
         state.status = Status::Running;
+        if state.kind == Kind::Container {
+            state.started = Some(streams::now());
+        }
         state.save(&instance.directory)?;
-        (child, stdout_file, stderr_file, terminal, control, relay)
+        if let Some(root) = instance.store() {
+            streams::record_event(root, &state, "start");
+        }
+        (
+            child,
+            stdout_file,
+            stderr_file,
+            terminal,
+            control,
+            relay,
+            recorder,
+            state.generation,
+        )
     };
     let input = if let Some(master) = &terminal {
         Some(Input::start(master.try_clone()?))
@@ -564,10 +809,20 @@ pub(super) fn execute_instance(
         None => Box::new(child.stdout.take().context("missing jail stdout pipe")?),
     };
     let stderr_pipe = child.stderr.take();
-    let stdout = thread::spawn(move || output(stdout_pipe, stdout_file, forward, false));
+    let stdout_recorder = recorder.clone();
+    let stdout = thread::spawn(move || {
+        output(
+            stdout_pipe,
+            stdout_file,
+            forward,
+            false,
+            stdout_recorder,
+            generation,
+        )
+    });
     let stderr = thread::spawn(move || {
         if let Some(pipe) = stderr_pipe {
-            output(pipe, stderr_file, forward, true)?;
+            output(pipe, stderr_file, forward, true, recorder, generation)?;
         }
         Ok::<_, io::Error>(())
     });
@@ -590,8 +845,16 @@ pub(super) fn execute_instance(
     drop(input);
     drop(terminal);
     drop(relay);
-    let cleaned = instance.with_resources(|state, action| {
-        cleanup(&instance.directory, &instance.rootfs, action, state)?;
+    instance.with_resources(|state, action| {
+        cleanup(&instance.directory, &instance.rootfs, action, state)
+    })?;
+    let stdout = stdout
+        .join()
+        .map_err(|_| anyhow::anyhow!("stdout relay panicked"));
+    let stderr = stderr
+        .join()
+        .map_err(|_| anyhow::anyhow!("stderr relay panicked"));
+    instance.with_resources(|state, _| {
         state.status = if state.kind == Kind::Build {
             Status::Created
         } else if exited.is_ok() {
@@ -600,15 +863,17 @@ pub(super) fn execute_instance(
             Status::Failed
         };
         state.exit_code = exited.as_ref().ok().copied();
-        state.save(&instance.directory)
-    });
-    cleaned?;
-    stdout
-        .join()
-        .map_err(|_| anyhow::anyhow!("stdout relay panicked"))??;
-    stderr
-        .join()
-        .map_err(|_| anyhow::anyhow!("stderr relay panicked"))??;
+        if state.kind == Kind::Container {
+            state.finished = Some(streams::now());
+        }
+        state.save(&instance.directory)?;
+        if let Some(root) = instance.store() {
+            streams::record_event(root, state, "die");
+        }
+        Ok(())
+    })?;
+    stdout??;
+    stderr??;
     if let Ok(code) = &exited {
         for mut waiter in waiters {
             let _ = writeln!(waiter, "ok {code}");
@@ -617,13 +882,26 @@ pub(super) fn execute_instance(
     exited
 }
 
-fn output(pipe: impl Read, file: File, forward: bool, stderr: bool) -> io::Result<()> {
+fn output(
+    pipe: impl Read,
+    file: File,
+    forward: bool,
+    stderr: bool,
+    recorder: Option<streams::Recorder>,
+    generation: u64,
+) -> io::Result<()> {
+    let record = |chunk: &[u8]| {
+        if let Some(recorder) = &recorder {
+            streams::append_frame(recorder, stderr, generation, chunk)?;
+        }
+        Ok(())
+    };
     if !forward {
-        copy_output(pipe, file, io::sink())
+        copy_output(pipe, file, io::sink(), record)
     } else if stderr {
-        copy_output(pipe, file, io::stderr())
+        copy_output(pipe, file, io::stderr(), record)
     } else {
-        copy_output(pipe, file, io::stdout())
+        copy_output(pipe, file, io::stdout(), record)
     }
 }
 
@@ -968,6 +1246,64 @@ fn follow(
     }
 }
 
+pub fn spawn_exec(
+    root: &Path,
+    id: &str,
+    command: &[String],
+    env: &[String],
+    workdir: Option<&str>,
+    user: Option<&str>,
+) -> Result<Child> {
+    let id = resolve_id(root, id)?;
+    let directory = container_directory(root, &id)?;
+    let _action = action_lock(&directory)?;
+    let state = container_record(&directory, &id)?;
+    ensure!(
+        state.status == Status::Running,
+        "container {id} is not running"
+    );
+    let launch = require_launch(&state)?;
+    let mut environment = BTreeMap::new();
+    for entry in &launch.env {
+        let (key, value) = entry
+            .split_once('=')
+            .context("invalid saved environment entry")?;
+        environment.insert(key, value);
+    }
+    for entry in env {
+        if let Some((key, value)) = entry.split_once('=') {
+            environment.insert(key, value);
+        } else {
+            environment.remove(entry.as_str());
+        }
+    }
+    let env: Vec<_> = environment
+        .into_iter()
+        .map(|(key, value)| format!("{key}={value}"))
+        .collect();
+    let workdir = workdir.unwrap_or(&launch.workdir);
+    let user = user.unwrap_or(&launch.user);
+    validate_payload(&PayloadSpec {
+        command,
+        env: &env,
+        workdir,
+        user,
+        mounts: &[],
+        interactive: false,
+        tty: false,
+    })?;
+    let jid = host::jail_id(&state.jail_name(), &directory.join("rootfs"), &state.token)?;
+    launch::spawn(
+        jid,
+        command,
+        &env,
+        workdir,
+        user,
+        false,
+        [Stdio::null(), Stdio::piped(), Stdio::piped()],
+    )
+}
+
 pub fn exec(
     root: &Path,
     id: &str,
@@ -1054,6 +1390,73 @@ mod tests {
     use super::*;
 
     #[test]
+    fn stale_generation_cannot_signal_or_force_stop_its_replacement() -> Result<()> {
+        let store = tempfile::tempdir()?;
+        let instance = Instance::new(store.path(), false, Kind::Container, Network::None)?;
+        instance.with_resources(|state, _| {
+            state.generation = 2;
+            state.status = Status::Running;
+            state.save(&instance.directory)
+        })?;
+        assert!(!signal_generation(
+            &instance.directory,
+            &instance.id,
+            1,
+            libc::SIGTERM
+        )?);
+        stop_with_generation(store.path(), &instance.id, Some(1))?;
+        stop_graceful_generation(store.path(), &instance.id, Duration::ZERO, 1)?;
+        let state = container_record(&instance.directory, &instance.id)?;
+        assert_eq!(state.generation, 2);
+        assert_eq!(state.status, Status::Running);
+        Ok(())
+    }
+
+    #[test]
+    fn project_recovery_leaves_unlisted_containers_and_incomplete_builds_alone() -> Result<()> {
+        let store = tempfile::tempdir()?;
+        let interrupted = |owner: &str| -> Result<String> {
+            let instance = Instance::new(store.path(), false, Kind::Container, Network::None)?;
+            instance.with_resources(|state, _| {
+                state.status = Status::Running;
+                state.launch = Some(Launch {
+                    name: None,
+                    image: "sha256:example".into(),
+                    command: vec!["/bin/sh".into()],
+                    env: Vec::new(),
+                    workdir: "/".into(),
+                    user: "".into(),
+                    interactive: false,
+                    tty: false,
+                    mounts: Vec::new(),
+                    metadata: LaunchMetadata {
+                        owner: Some(owner.into()),
+                        ..Default::default()
+                    },
+                });
+                state.save(&instance.directory)
+            })?;
+            Ok(instance.id.clone())
+        };
+        let selected = interrupted("selected")?;
+        let unlisted = interrupted("unlisted")?;
+        let build = Instance::new(store.path(), true, Kind::Build, Network::None)?;
+        let build_path = build.directory.clone();
+        drop(build);
+        recover_project(store.path(), "selected")?;
+        assert_eq!(
+            container_view(store.path(), &selected)?.state,
+            Status::Interrupted
+        );
+        assert_eq!(
+            container_view(store.path(), &unlisted)?.state,
+            Status::Running
+        );
+        assert!(build_path.is_dir());
+        Ok(())
+    }
+
+    #[test]
     fn created_launch_survives_recovery_and_keeps_named_volume() -> Result<()> {
         let store = tempfile::tempdir()?;
         let store = store.path().canonicalize()?;
@@ -1067,6 +1470,7 @@ mod tests {
             interactive: false,
             tty: false,
             mounts: vec![MountSpec::parse_volume("data:/data:rw")?],
+            metadata: LaunchMetadata::default(),
         };
         let id = create(&store, false, Network::None, spec.clone(), |_| Ok(()))?;
         assert!(create(&store, false, Network::None, spec, |_| Ok(())).is_err());
@@ -1141,6 +1545,7 @@ mod tests {
             interactive: false,
             tty: false,
             mounts: Vec::new(),
+            metadata: LaunchMetadata::default(),
         };
         let prepared = prepare_run(&store, true, Network::None, spec, |_| Ok(()))?;
         let id = prepared.id().to_owned();

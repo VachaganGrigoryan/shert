@@ -88,7 +88,7 @@ impl MountSpec {
         }
     }
 
-    fn named(name: &str, target: PathBuf, read_only: bool, copy: bool) -> Result<Self> {
+    pub fn named(name: &str, target: PathBuf, read_only: bool, copy: bool) -> Result<Self> {
         validate_name(name)?;
         Self::new(
             Source::Volume {
@@ -98,6 +98,28 @@ impl MountSpec {
             target,
             read_only,
         )
+    }
+
+    pub fn target(&self) -> &Path {
+        &self.target
+    }
+
+    pub fn read_only(&self) -> bool {
+        self.read_only
+    }
+
+    pub fn volume_name(&self) -> Option<&str> {
+        match &self.source {
+            Source::Volume { name, .. } => Some(name),
+            _ => None,
+        }
+    }
+
+    pub fn bind_source(&self) -> Option<&Path> {
+        match &self.source {
+            Source::Bind(path) => Some(path),
+            _ => None,
+        }
     }
 
     pub fn bind(source: PathBuf, target: PathBuf, read_only: bool) -> Result<Self> {
@@ -148,7 +170,7 @@ fn normalize_target(path: &Path) -> Result<PathBuf> {
     Ok(target)
 }
 
-pub(super) fn validate_mounts(specs: &[MountSpec]) -> Result<()> {
+pub fn validate_mounts(specs: &[MountSpec]) -> Result<()> {
     for (index, spec) in specs.iter().enumerate() {
         ensure!(
             normalize_target(&spec.target)? == spec.target,
@@ -227,12 +249,102 @@ pub fn volume_create(root: &Path, name: &str) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug)]
+pub struct VolumeInfo {
+    pub name: String,
+    pub mountpoint: PathBuf,
+    pub metadata: ResourceMetadata,
+}
+
+pub fn volume_create_with(
+    root: &Path,
+    name: &str,
+    metadata: ResourceMetadata,
+) -> Result<VolumeInfo> {
+    validate_name(name)?;
+    let _lock = lock(root)?;
+    let parent = volumes(root)?;
+    let destination = parent.join(name);
+    if fs::symlink_metadata(&destination).is_ok() {
+        let info = info_unlocked(root, name)?;
+        ensure!(
+            info.metadata == metadata,
+            "volume {name} exists with incompatible ownership or labels"
+        );
+        return Ok(info);
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let temporary = tempfile::Builder::new()
+        .prefix(".creating-")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(&parent)?;
+    check_private(temporary.path())?;
+    fs::create_dir(temporary.path().join("data"))?;
+    let file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(temporary.path().join("metadata.json"))?;
+    serde_json::to_writer(&file, &metadata)?;
+    file.sync_all()?;
+    File::open(temporary.path())?.sync_all()?;
+    fs::rename(temporary.path(), &destination)?;
+    File::open(&parent)?.sync_all()?;
+    Ok(VolumeInfo {
+        name: name.into(),
+        mountpoint: destination.join("data"),
+        metadata,
+    })
+}
+
+pub fn volume_info(root: &Path, name: &str) -> Result<VolumeInfo> {
+    let _lock = lock(root)?;
+    info_unlocked(root, name)
+}
+
+fn info_unlocked(root: &Path, name: &str) -> Result<VolumeInfo> {
+    let data = mountpoint(root, name)?;
+    let path = volumes(root)?.join(name).join("metadata.json");
+    let metadata = match File::open(path) {
+        Ok(file) => serde_json::from_reader(file)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => ResourceMetadata::default(),
+        Err(error) => return Err(error.into()),
+    };
+    Ok(VolumeInfo {
+        name: name.into(),
+        mountpoint: data,
+        metadata,
+    })
+}
+
+pub fn volume_infos(root: &Path) -> Result<Vec<VolumeInfo>> {
+    let _lock = lock(root)?;
+    let mut result = Vec::new();
+    for entry in fs::read_dir(volumes(root)?)? {
+        let entry = entry?;
+        if let Some(name) = entry
+            .file_name()
+            .to_str()
+            .filter(|name| !name.starts_with('.'))
+        {
+            result.push(info_unlocked(root, name)?);
+        }
+    }
+    result.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(result)
+}
+
 pub fn volume_inspect(root: &Path, name: &str) -> Result<serde_json::Value> {
     let _lock = lock(root)?;
     inspect_unlocked(root, name)
 }
 
 fn inspect_unlocked(root: &Path, name: &str) -> Result<serde_json::Value> {
+    let data = mountpoint(root, name)?;
+    Ok(serde_json::json!({"name": name, "mountpoint": data}))
+}
+
+fn mountpoint(root: &Path, name: &str) -> Result<PathBuf> {
     validate_name(name)?;
     let volume = volumes(root)?.join(name);
     check_private(&volume)?;
@@ -241,7 +353,7 @@ fn inspect_unlocked(root: &Path, name: &str) -> Result<serde_json::Value> {
         fs::symlink_metadata(&data)?.is_dir(),
         "invalid volume data path"
     );
-    Ok(serde_json::json!({"name": name, "mountpoint": data}))
+    Ok(data)
 }
 
 pub fn volume_ls(root: &Path) -> Result<serde_json::Value> {
@@ -257,8 +369,20 @@ pub fn volume_ls(root: &Path) -> Result<serde_json::Value> {
 }
 
 pub fn volume_rm(root: &Path, name: &str) -> Result<()> {
+    remove_volume(root, name, None)
+}
+
+pub fn volume_rm_owned(root: &Path, name: &str, owner: &str) -> Result<()> {
+    remove_volume(root, name, Some(owner))
+}
+
+fn remove_volume(root: &Path, name: &str, owner: Option<&str>) -> Result<()> {
     let _lock = lock(root)?;
-    inspect_unlocked(root, name)?;
+    let volume_info = info_unlocked(root, name)?;
+    ensure!(
+        owner.is_none() || volume_info.metadata.owner.as_deref() == owner,
+        "volume {name} belongs to another owner"
+    );
     let instances = instances_directory(root)?;
     let _registration = registration_lock(&instances)?;
     for entry in fs::read_dir(instances)? {
@@ -555,6 +679,27 @@ mod tests {
         symlink(&outside, root.join("alias"))?;
         assert!(mount_path(&root, &root.join("alias/escape"), false).is_err());
         assert_eq!(mount_path(&root, &root.join("new/target"), true)?.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn project_volume_creation_does_not_adopt_existing_data() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        volume_create(root.path(), "legacy")?;
+        let metadata = ResourceMetadata {
+            labels: BTreeMap::new(),
+            owner: Some("project-a".into()),
+        };
+        assert!(volume_create_with(root.path(), "legacy", metadata.clone()).is_err());
+        let volume = volume_create_with(root.path(), "project-data", metadata.clone())?;
+        fs::write(volume.mountpoint.join("counter"), "1")?;
+        assert_eq!(
+            volume_create_with(root.path(), "project-data", metadata.clone())?.metadata,
+            metadata
+        );
+        assert!(volume_rm_owned(root.path(), "project-data", "project-b").is_err());
+        assert_eq!(fs::read_to_string(volume.mountpoint.join("counter"))?, "1");
+        assert!(volume_info(root.path(), "legacy")?.metadata.owner.is_none());
         Ok(())
     }
 }

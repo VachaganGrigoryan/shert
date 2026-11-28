@@ -115,6 +115,14 @@ pub(super) fn references_anchor(nat: &str) -> bool {
     })
 }
 
+pub(super) fn references_filter_anchor(rules: &str) -> bool {
+    rules.lines().any(|line| {
+        line.trim()
+            .strip_prefix("anchor \"shert/*\"")
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+    })
+}
+
 /// Whether `pfctl -s info` reports pf as enabled.
 #[cfg(any(target_os = "freebsd", test))]
 pub(super) fn pf_enabled(info: &str) -> bool {
