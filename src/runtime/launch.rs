@@ -42,14 +42,53 @@ pub(super) fn spawn(
     tty: bool,
     stdio: [Stdio; 3],
 ) -> Result<Child> {
+    spawn_payload(
+        Payload {
+            jid,
+            command: command.to_vec(),
+            env: env.to_vec(),
+            workdir: workdir.to_owned(),
+            user: user.to_owned(),
+            tty,
+        },
+        stdio,
+        Duration::from_secs(15),
+    )
+}
+
+#[cfg(target_os = "freebsd")]
+pub(super) fn probe(
+    jid: i32,
+    command: Vec<String>,
+    env: Vec<String>,
+    workdir: String,
+    user: String,
+    stdio: [Stdio; 3],
+    timeout: Duration,
+) -> Result<Child> {
+    spawn_payload(
+        Payload {
+            jid,
+            command,
+            env,
+            workdir,
+            user,
+            tty: false,
+        },
+        stdio,
+        timeout.min(Duration::from_secs(15)),
+    )
+}
+
+fn spawn_payload(payload: Payload, stdio: [Stdio; 3], timeout: Duration) -> Result<Child> {
     use std::os::{
         fd::AsRawFd,
         unix::{net::UnixStream, process::CommandExt},
     };
     let [stdin, stdout, stderr] = stdio;
     let (mut channel, child_channel) = UnixStream::pair()?;
-    channel.set_read_timeout(Some(Duration::from_secs(15)))?;
-    channel.set_write_timeout(Some(Duration::from_secs(15)))?;
+    channel.set_read_timeout(Some(timeout))?;
+    channel.set_write_timeout(Some(timeout))?;
     let fd = child_channel.as_raw_fd();
     let executable = std::env::current_exe()?;
     let mut launch = Command::new(executable);
@@ -74,17 +113,7 @@ pub(super) fn spawn(
     let mut child = launch.spawn().context("spawn native jail launcher")?;
     drop(child_channel);
     let result = (|| -> Result<()> {
-        serde_json::to_writer(
-            &mut channel,
-            &Payload {
-                jid,
-                command: command.to_vec(),
-                env: env.to_vec(),
-                workdir: workdir.to_owned(),
-                user: user.to_owned(),
-                tty,
-            },
-        )?;
+        serde_json::to_writer(&mut channel, &payload)?;
         channel.shutdown(std::net::Shutdown::Write)?;
         let mut failure = Vec::new();
         channel.take(32768).read_to_end(&mut failure)?;

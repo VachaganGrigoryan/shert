@@ -25,6 +25,8 @@ pub struct Launch {
     pub interactive: bool,
     pub tty: bool,
     pub mounts: Vec<MountSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<HealthSpec>,
     #[serde(default)]
     pub metadata: LaunchMetadata,
 }
@@ -143,6 +145,9 @@ pub fn prepare_run(
 pub fn validate_launch(launch: &Launch) -> Result<()> {
     validate_payload(&launch.payload())?;
     volume::validate_mounts(&launch.mounts)?;
+    if let Some(health) = &launch.health {
+        health.validate()?;
+    }
     if let Some(name) = &launch.name {
         ensure!(
             !valid_id(name)
@@ -198,9 +203,33 @@ pub struct ContainerView {
     pub started: Option<u64>,
     pub finished: Option<u64>,
     pub generation: u64,
+    pub health: Option<HealthView>,
 }
 
-fn view(mut record: Record) -> Result<ContainerView> {
+fn active(status: Status) -> bool {
+    matches!(
+        status,
+        Status::Starting | Status::Running | Status::Stopping
+    )
+}
+
+fn view(directory: &Path, mut record: Record, observe_liveness: bool) -> Result<ContainerView> {
+    if active(record.status)
+        && (observe_liveness
+            || record
+                .launch
+                .as_ref()
+                .is_some_and(|launch| launch.health.is_some()))
+    {
+        let owner = optional_owner(directory)?.context("container has no owner lock")?;
+        let inactive = try_lock(owner)?;
+        // Refresh the record after checking the owner. A just-finished owner
+        // may have published its terminal state since the snapshot was read.
+        record = container_record(directory, &record.id)?;
+        if inactive.is_some() && active(record.status) {
+            record.status = Status::Interrupted;
+        }
+    }
     let ipv6 = if record.network_lease_pending {
         managed::read_lease(&record.token)?.map(|lease| lease.address6)
     } else {
@@ -222,19 +251,54 @@ fn view(mut record: Record) -> Result<ContainerView> {
         started: record.started,
         finished: record.finished,
         generation: record.generation,
+        health: if record.status == Status::Running {
+            record.health
+        } else {
+            None
+        },
     })
 }
 
 pub fn container_view(root: &Path, id: &str) -> Result<ContainerView> {
     let id = resolve_id(root, id)?;
-    view(container_record(&container_directory(root, &id)?, &id)?)
+    let directory = container_directory(root, &id)?;
+    view(&directory, container_record(&directory, &id)?, false)
 }
 
 pub fn container_views(root: &Path) -> Result<Vec<ContainerView>> {
-    records(&instances_directory(root)?)?
+    let instances = instances_directory(root)?;
+    records(&instances)?
         .into_iter()
         .filter(|record| record.launch.is_some())
-        .map(view)
+        .map(|record| view(&instances.join(&record.id), record, false))
+        .collect()
+}
+
+pub(crate) fn project_container_views(root: &Path, project: &str) -> Result<Vec<ContainerView>> {
+    let instances = root.join("instances");
+    if let Err(error) = check_private(&instances) {
+        return if is_missing(&error) {
+            Ok(Vec::new())
+        } else {
+            Err(error)
+        };
+    }
+    let registration = match open_lock(&instances.join("registration.lock"), false) {
+        Ok(lock) => lock,
+        Err(error) if is_missing(&error) => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    registration.lock_shared()?;
+    records_unlocked(&instances)?
+        .into_iter()
+        .filter(|record| {
+            record
+                .launch
+                .as_ref()
+                .and_then(|launch| launch.metadata.owner.as_deref())
+                == Some(project)
+        })
+        .map(|record| view(&instances.join(&record.id), record, true))
         .collect()
 }
 
@@ -710,7 +774,17 @@ pub(super) fn execute_instance(
 ) -> Result<i32> {
     validate_payload(&spec)?;
     let signals = host::Signals::install()?;
-    let (mut child, stdout_file, stderr_file, mut terminal, control, relay, recorder, generation) = {
+    let (
+        mut child,
+        stdout_file,
+        stderr_file,
+        mut terminal,
+        control,
+        relay,
+        recorder,
+        generation,
+        health,
+    ) = {
         let action = action_lock(&instance.directory)?;
         let mut state = Record::read(&instance.directory, &instance.id)?;
         ensure!(
@@ -722,6 +796,14 @@ pub(super) fn execute_instance(
         );
         state.status = Status::Starting;
         state.exit_code = None;
+        state.health = None;
+        let health = state
+            .launch
+            .as_ref()
+            .and_then(|launch| launch.health.clone());
+        if let Some(health) = &health {
+            health.validate()?;
+        }
         if state.kind == Kind::Container {
             state.generation += 1;
             state.started = None;
@@ -781,6 +863,7 @@ pub(super) fn execute_instance(
             stdio,
         )?;
         state.status = Status::Running;
+        state.health = health.as_ref().map(|_| HealthView::starting());
         if state.kind == Kind::Container {
             state.started = Some(streams::now());
         }
@@ -797,6 +880,7 @@ pub(super) fn execute_instance(
             relay,
             recorder,
             state.generation,
+            health,
         )
     };
     let input = if let Some(master) = &terminal {
@@ -834,12 +918,20 @@ pub(super) fn execute_instance(
     }
     let mut input = input;
     let mut waiters = Vec::new();
-    let exited = wait_for_payload(&mut child, &signals, instance, |child| {
+    let mut monitor = health.map(health::Monitor::new);
+    let exited = wait_for_payload(&mut child, &signals, instance, |child, stopping| {
+        if stopping {
+            return health::stop_monitor(&mut monitor, instance, generation);
+        }
         if let Some(control) = &control {
             control.service(child, &mut input, terminal.as_mut(), &mut waiters)?;
         }
+        if let Some(monitor) = &mut monitor {
+            monitor.tick(instance, generation)?;
+        }
         Ok(())
     });
+    let stopped_health = health::stop_monitor(&mut monitor, instance, generation);
     // The supervisor owns the main child until wait reaps it. Close the
     // terminal master handles before joining output after jail teardown.
     drop(input);
@@ -874,6 +966,7 @@ pub(super) fn execute_instance(
     })?;
     stdout??;
     stderr??;
+    stopped_health?;
     if let Ok(code) = &exited {
         for mut waiter in waiters {
             let _ = writeln!(waiter, "ok {code}");
@@ -1390,6 +1483,63 @@ mod tests {
     use super::*;
 
     #[test]
+    fn project_view_suppresses_health_after_supervisor_loss() -> Result<()> {
+        let store = tempfile::tempdir()?;
+        let instance = Instance::new(store.path(), false, Kind::Container, Network::None)?;
+        instance.with_resources(|state, _| {
+            state.generation = 3;
+            state.status = Status::Running;
+            state.health = Some(HealthView {
+                status: HealthStatus::Healthy,
+                output: "ready".into(),
+            });
+            state.launch = Some(Launch {
+                name: None,
+                image: "sha256:example".into(),
+                command: vec!["/bin/sh".into()],
+                env: Vec::new(),
+                workdir: "/".into(),
+                user: String::new(),
+                interactive: false,
+                tty: false,
+                mounts: Vec::new(),
+                health: Some(HealthSpec {
+                    command: vec!["/bin/true".into()],
+                    interval: Duration::from_secs(1),
+                    timeout: Duration::from_secs(1),
+                    start_period: Duration::ZERO,
+                    start_interval: Duration::from_secs(1),
+                    retries: 1,
+                }),
+                metadata: LaunchMetadata {
+                    owner: Some("fixture".into()),
+                    ..LaunchMetadata::default()
+                },
+            });
+            state.save(&instance.directory)
+        })?;
+        let live = project_container_views(store.path(), "fixture")?
+            .pop()
+            .unwrap();
+        assert_eq!(live.health.unwrap().status, HealthStatus::Healthy);
+        let id = instance.id.clone();
+        let directory = instance.directory.clone();
+        drop(instance);
+        let stale = project_container_views(store.path(), "fixture")?
+            .pop()
+            .unwrap();
+        assert_eq!(stale.generation, 3);
+        assert_eq!(stale.state, Status::Interrupted);
+        assert!(stale.health.is_none());
+        assert_eq!(
+            container_view(store.path(), &id)?.state,
+            Status::Interrupted
+        );
+        assert_eq!(container_record(&directory, &id)?.status, Status::Running);
+        Ok(())
+    }
+
+    #[test]
     fn stale_generation_cannot_signal_or_force_stop_its_replacement() -> Result<()> {
         let store = tempfile::tempdir()?;
         let instance = Instance::new(store.path(), false, Kind::Container, Network::None)?;
@@ -1429,6 +1579,7 @@ mod tests {
                     interactive: false,
                     tty: false,
                     mounts: Vec::new(),
+                    health: None,
                     metadata: LaunchMetadata {
                         owner: Some(owner.into()),
                         ..Default::default()
@@ -1470,6 +1621,7 @@ mod tests {
             interactive: false,
             tty: false,
             mounts: vec![MountSpec::parse_volume("data:/data:rw")?],
+            health: None,
             metadata: LaunchMetadata::default(),
         };
         let id = create(&store, false, Network::None, spec.clone(), |_| Ok(()))?;
@@ -1545,6 +1697,7 @@ mod tests {
             interactive: false,
             tty: false,
             mounts: Vec::new(),
+            health: None,
             metadata: LaunchMetadata::default(),
         };
         let prepared = prepare_run(&store, true, Network::None, spec, |_| Ok(()))?;

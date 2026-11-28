@@ -2,6 +2,7 @@ use crate::{image, runtime};
 use anyhow::{Context, Result, ensure};
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::time::Duration;
 
 #[derive(Default)]
 pub struct CreateOptions {
@@ -18,6 +19,81 @@ pub struct CreateOptions {
     pub labels: BTreeMap<String, String>,
     pub owner: Option<String>,
     pub aliases: Vec<String>,
+    pub healthcheck: Option<HealthOverride>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HealthOverride {
+    test: Option<Vec<String>>,
+    interval: Option<i64>,
+    timeout: Option<i64>,
+    start_period: Option<i64>,
+    start_interval: Option<i64>,
+    retries: Option<u64>,
+    #[serde(default)]
+    disable: bool,
+}
+
+fn health_spec(
+    config: &image::Config,
+    over: Option<HealthOverride>,
+) -> Result<Option<runtime::HealthSpec>> {
+    let mut check = config.healthcheck.clone().unwrap_or_default();
+    if let Some(over) = over {
+        if over.disable {
+            return Ok(None);
+        }
+        if let Some(test) = over.test {
+            check.test = test;
+        }
+        check.interval = over.interval.unwrap_or(check.interval);
+        check.timeout = over.timeout.unwrap_or(check.timeout);
+        check.start_period = over.start_period.unwrap_or(check.start_period);
+        check.start_interval = over.start_interval.unwrap_or(check.start_interval);
+        if let Some(retries) = over.retries {
+            check.retries = retries
+                .try_into()
+                .context("healthcheck retries out of range")?;
+        }
+    }
+    let command = match check.test.split_first() {
+        None => return Ok(None),
+        Some((mode, [])) if mode == "NONE" => return Ok(None),
+        Some((mode, args)) if mode == "CMD" && !args.is_empty() => args.to_vec(),
+        Some((mode, [script])) if mode == "CMD-SHELL" && !script.is_empty() => {
+            let mut shell = config.shell.clone();
+            if shell.is_empty() {
+                shell = vec!["/bin/sh".into(), "-c".into()];
+            }
+            shell.push(script.clone());
+            shell
+        }
+        _ => anyhow::bail!("invalid healthcheck test command"),
+    };
+    fn timing(name: &str, nanos: i64, default_seconds: u64) -> Result<Duration> {
+        let nanos = u64::try_from(nanos).with_context(|| format!("negative healthcheck {name}"))?;
+        Ok(if nanos == 0 {
+            Duration::from_secs(default_seconds)
+        } else {
+            Duration::from_nanos(nanos)
+        })
+    }
+    Ok(Some(runtime::HealthSpec {
+        command,
+        interval: timing("interval", check.interval, 30)?,
+        timeout: timing("timeout", check.timeout, 30)?,
+        start_period: timing("start period", check.start_period, 0)?,
+        start_interval: timing("start interval", check.start_interval, 5)?,
+        retries: if check.retries == 0 {
+            3
+        } else {
+            check
+                .retries
+                .try_into()
+                .context("healthcheck retries out of range")?
+        },
+    }))
 }
 
 pub fn resolve(root: &Path, options: CreateOptions) -> Result<(runtime::Launch, image::Image)> {
@@ -27,6 +103,7 @@ pub fn resolve(root: &Path, options: CreateOptions) -> Result<(runtime::Launch, 
         image::resolve(root, &options.reference)?
     };
     let config = &image.config;
+    let health = health_spec(config, options.healthcheck)?;
     let has_entrypoint = options.entrypoint.is_some();
     let entrypoint = options
         .entrypoint
@@ -85,6 +162,7 @@ pub fn resolve(root: &Path, options: CreateOptions) -> Result<(runtime::Launch, 
             tty: options.tty,
             mounts: options.mounts,
             metadata,
+            health,
         },
         image,
     ))

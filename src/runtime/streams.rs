@@ -399,6 +399,7 @@ mod tests {
             interactive: false,
             tty: false,
             mounts: Vec::new(),
+            health: None,
             metadata: LaunchMetadata {
                 labels: BTreeMap::from([("com.docker.compose.project".into(), "fixture".into())]),
                 ..LaunchMetadata::default()

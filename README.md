@@ -4,7 +4,7 @@ Shert builds OCI images and runs them in FreeBSD jails through a Docker-style `s
 
 ## Project status
 
-M4.1 packages passed the installation, host integration, and M1–M4 regression gates on FreeBSD 15.1 `amd64` and `arm64`. The CLI and engine are in Rust. The build and Compose frontend and release validation are in Go. [Roadmap](docs/ROADMAP.md) · [Compatibility matrix](docs/COMPATIBILITY.md) · [M4.1 verification record](docs/M4.1-VALIDATION.md#verification-record)
+M4.2 packages passed the native build, Compose, reboot, and M1–M4 regression gates on FreeBSD 15.1 `amd64` and `arm64`. The CLI and engine are in Rust. The build and Compose frontend and release validation are in Go. [Roadmap](docs/ROADMAP.md) · [Compatibility matrix](docs/COMPATIBILITY.md) · [M4.2 verification record](docs/M4.2-VALIDATION.md#verification-record)
 
 ## Install on FreeBSD
 
@@ -143,9 +143,26 @@ on FreeBSD 15.1 amd64 and arm64.
 ~~~
 shert compose config
 shert compose up --build -d
+shert compose ps
+shert compose exec -T web /bin/sh -c 'pwd'
 shert compose logs -f
 shert compose down
 ~~~
+
+In a native Compose build, `build.dockerfile` selects the recipe explicitly.
+Otherwise Shert looks for `Dockerfile`, then `Shertfile`. Both accept octal
+and symbolic `COPY --chmod`, numeric `COPY --chown`, `SHELL`, and
+`HEALTHCHECK`.
+
+Enable optional services with `shert compose --profile debug up -d` or
+`COMPOSE_PROFILES=debug`. Run `shert compose down` before removing a profile
+whose services were prepared. Named volumes survive unless you add `-v`.
+
+`compose ps` shows service health. A service can inherit an image's
+`HEALTHCHECK` or configure `healthcheck:` in Compose. A required
+`service_healthy` dependency must pass its check before the dependent starts,
+including when the saved project starts at boot. Use `compose ps -a` to see
+prepared and stopped services. [M4.2 validation](docs/M4.2-VALIDATION.md)
 
 A root-owned local socket also serves a Docker Engine API v1.44 subset for
 preloaded FreeBSD images. See the guest setup, covered workflows, and

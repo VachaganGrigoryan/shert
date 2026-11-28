@@ -24,6 +24,30 @@ const DOCKER_LAYER_GZIP: &str = "application/vnd.docker.image.rootfs.diff.tar.gz
 const RELEASE: &str = "15.1-RELEASE";
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default, rename_all = "PascalCase")]
+pub struct HealthConfig {
+    #[serde(
+        deserialize_with = "null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub test: Vec<String>,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub interval: i64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub timeout: i64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub start_period: i64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub start_interval: i64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub retries: i64,
+}
+
+fn is_zero(number: &i64) -> bool {
+    *number == 0
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Config {
     #[serde(
@@ -69,6 +93,14 @@ pub struct Config {
         skip_serializing_if = "BTreeMap::is_empty"
     )]
     pub labels: BTreeMap<String, String>,
+    #[serde(
+        rename = "Shell",
+        deserialize_with = "null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub shell: Vec<String>,
+    #[serde(rename = "Healthcheck", skip_serializing_if = "Option::is_none")]
+    pub healthcheck: Option<HealthConfig>,
     #[serde(flatten)]
     extra: BTreeMap<String, serde_json::Value>,
 }
@@ -806,6 +838,12 @@ mod tests {
             Config {
                 user: "42:43".into(),
                 labels: BTreeMap::from([("fixture".into(), "metadata".into())]),
+                shell: vec!["/bin/sh".into(), "-ec".into()],
+                healthcheck: Some(HealthConfig {
+                    test: vec!["CMD-SHELL".into(), "test -f /fixture".into()],
+                    interval: 1_000_000_000,
+                    ..HealthConfig::default()
+                }),
                 ..Config::default()
             },
             BTreeMap::new(),
@@ -822,6 +860,14 @@ mod tests {
         assert_eq!(loaded.digest, image.digest);
         assert_eq!(loaded.config.user, "42:43");
         assert_eq!(loaded.config.labels["fixture"], "metadata");
+        assert_eq!(loaded.config.shell, ["/bin/sh", "-ec"]);
+        let health = loaded
+            .config
+            .healthcheck
+            .as_ref()
+            .context("missing archived health check")?;
+        assert_eq!(health.test, ["CMD-SHELL", "test -f /fixture"]);
+        assert_eq!(health.interval, 1_000_000_000);
         let extracted = tempfile::tempdir()?;
         unpack(target.path(), &loaded, extracted.path())?;
         assert_eq!(fs::read(extracted.path().join("fixture"))?, b"payload");

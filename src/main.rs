@@ -148,6 +148,8 @@ enum Action {
     },
     #[command(name = "__jail-launch", hide = true)]
     JailLaunch,
+    #[command(name = "__health-probe", hide = true)]
+    HealthProbe,
     Inspect {
         id: String,
     },
@@ -380,11 +382,16 @@ fn execute(cli: Cli) -> Result<i32> {
         rustix::process::geteuid().is_root(),
         "this command requires root"
     );
+    if matches!(cli.command, Action::HealthProbe) {
+        return runtime::health_probe();
+    }
     let saved_project = match &cli.command {
         Action::Compose(options) => options.saved_project()?.is_some(),
         _ => false,
     };
-    if saved_project {
+    let reads_prepared =
+        matches!(&cli.command, Action::Compose(options) if options.reads_prepared());
+    if saved_project || reads_prepared {
         ensure!(
             cli.root.is_dir(),
             "no prepared Compose project in {}",
@@ -398,12 +405,12 @@ fn execute(cli: Cli) -> Result<i32> {
     if let Action::Supervise { ref id } = cli.command {
         return runtime::supervise(&root, id);
     }
-    if !saved_project {
+    if !saved_project && !reads_prepared {
         runtime::recover(&root)?;
     }
     match cli.command {
         Action::Version | Action::Doctor { .. } => unreachable!(),
-        Action::Compose(options) => options.execute(&root)?,
+        Action::Compose(options) => return options.execute(&root),
         Action::Serve { socket } => docker_api::serve(&root, &socket)?,
         Action::Pull { reference } => println!("{}", image::pull(&root, &reference)?),
         Action::Push { reference } => println!("{}", image::push(&root, &reference)?),
@@ -574,7 +581,7 @@ fn execute(cli: Cli) -> Result<i32> {
             NetworkAction::Inspect { name } => show(&runtime::network_inspect(&root, &name)?)?,
             NetworkAction::Rm { name } => runtime::network_rm(&root, &name)?,
         },
-        Action::Supervise { .. } | Action::JailLaunch => unreachable!(),
+        Action::Supervise { .. } | Action::JailLaunch | Action::HealthProbe => unreachable!(),
         Action::Inspect { id } => println!(
             "{}",
             serde_json::to_string_pretty(&runtime::inspect(&root, &id)?)?

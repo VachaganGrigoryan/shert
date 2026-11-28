@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 const nativeBase = "ghcr.io/freebsd/freebsd-notoolchain:15.1"
@@ -146,14 +147,78 @@ func TestInvalidRequests(t *testing.T) {
 		raw, message string
 	}{
 		{`{"version":1,"operation":"parse"}`, "unsupported protocol version 1"},
-		{`{"version":3,"operation":"other"}`, "unsupported operation"},
-		{`{"version":3} {"version":3}`, "exactly one request"},
-		{`{"version":3,`, "decode request"},
-		{`{"version":3,"operation":"ignore","patterns":"["}`, "parse ignore patterns"},
+		{`{"version":3,"operation":"parse"}`, "unsupported protocol version 3"},
+		{`{"version":4,"operation":"other"}`, "unsupported operation"},
+		{`{"version":4} {"version":4}`, "exactly one request"},
+		{`{"version":4,`, "decode request"},
+		{`{"version":4,"operation":"ignore","patterns":"["}`, "parse ignore patterns"},
 	}
 	for _, test := range tests {
 		if result := invokeRaw(t, test.raw); !strings.Contains(result.Error, test.message) {
 			t.Fatalf("request %q = %+v, want error containing %q", test.raw, result, test.message)
+		}
+	}
+}
+
+func TestCopyFlagsShellAndHealth(t *testing.T) {
+	result := invoke(t, request{Version: protocolVersion, Operation: "resolve", Recipe: `FROM scratch
+ARG PERMISSIONS=0000
+COPY --chmod=$PERMISSIONS --chown=123:456 source /target
+COPY --chmod=u=rwX,go=rX --chown=42 tree /tree
+SHELL ["/bin/sh", "-ec"]
+HEALTHCHECK --interval=2s --timeout=1s --start-period=3s --start-interval=500ms --retries=2 CMD echo alive
+HEALTHCHECK CMD ["/bin/check", "valid"]
+HEALTHCHECK NONE
+`})
+	if result.Error != "" || result.Instructions == nil || len(*result.Instructions) != 6 {
+		t.Fatalf("response = %+v", result)
+	}
+	steps := *result.Instructions
+	if mode, owner := steps[0].Mode, steps[0].Owner; mode == nil || *mode != 0 ||
+		owner == nil || *owner != (copyOwner{UID: 123, GID: 456}) {
+		t.Fatalf("unexpected octal COPY: %+v", steps[0])
+	}
+	if owner := steps[1].Owner; steps[1].SymbolicMode != "u=rwX,go=rX" ||
+		owner == nil || *owner != (copyOwner{UID: 42, GID: 42}) {
+		t.Fatalf("unexpected symbolic COPY: %+v", steps[1])
+	}
+	if got := steps[2].Args; !reflect.DeepEqual(got, []string{"/bin/sh", "-ec"}) {
+		t.Fatalf("shell = %q", got)
+	}
+	health := steps[3].Health
+	if health == nil || !reflect.DeepEqual(health.Test, []string{"CMD-SHELL", "echo alive"}) ||
+		health.Interval != 2*time.Second || health.Timeout != time.Second ||
+		health.StartPeriod != 3*time.Second || health.StartInterval != 500*time.Millisecond || health.Retries != 2 {
+		t.Fatalf("shell health check = %+v", health)
+	}
+	if health := steps[4].Health; health == nil || !reflect.DeepEqual(health.Test, []string{"CMD", "/bin/check", "valid"}) {
+		t.Fatalf("exec health check = %+v", health)
+	}
+	if health := steps[5].Health; health == nil || !reflect.DeepEqual(health.Test, []string{"NONE"}) {
+		t.Fatalf("health check reset = %+v", health)
+	}
+
+	result = invoke(t, request{Version: protocolVersion, Operation: "modes",
+		SymbolicMode: "u+s,u=rwX,go=rX", InputModes: []uint16{0o600, 0o700, 0o10600}})
+	if want := (map[uint16]uint16{0o600: 0o644, 0o700: 0o755, 0o10600: 0o755}); !reflect.DeepEqual(result.Modes, want) {
+		t.Fatalf("resolved modes = %v, want %v", result.Modes, want)
+	}
+}
+
+func TestInvalidCopyFlagsAndHealth(t *testing.T) {
+	for _, step := range []string{
+		"COPY --chmod=10000 input /output",
+		"COPY --chmod=889 input /output",
+		"COPY --chmod=${UNSET} input /output",
+		"COPY --chown=root input /output",
+		"COPY --chown=1:4294967295 input /output",
+		"COPY --chown=1: input /output",
+		"HEALTHCHECK --interval=1s NONE",
+		"SHELL /bin/sh -c",
+	} {
+		result := invoke(t, request{Version: protocolVersion, Operation: "resolve", Recipe: "FROM scratch\n" + step + "\n"})
+		if result.Error == "" {
+			t.Errorf("expected an error for %q", step)
 		}
 	}
 }

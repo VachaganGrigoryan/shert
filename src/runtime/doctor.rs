@@ -32,7 +32,11 @@ pub(crate) fn run(root: &Path, bridge: bool) -> i32 {
             let helper = crate::frontend::resolve()?;
             crate::build::check_frontend(&helper)
                 .with_context(|| format!("probe {}", helper.display()))?;
-            Ok(format!("{} (build protocol v3)", helper.display()))
+            Ok(format!(
+                "{} (build protocol v{})",
+                helper.display(),
+                crate::build::PROTOCOL
+            ))
         })(),
     );
     check_host(&mut report, bridge);

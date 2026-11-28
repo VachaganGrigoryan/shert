@@ -1,4 +1,4 @@
-use crate::{build, container, image, runtime};
+use crate::{build, container, context, image, runtime};
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
@@ -6,12 +6,12 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Args)]
 pub struct Options {
@@ -21,6 +21,8 @@ pub struct Options {
     name: Option<String>,
     #[arg(long = "env-file", global = true)]
     env_files: Vec<PathBuf>,
+    #[arg(long = "profile", global = true)]
+    profiles: Vec<String>,
     #[command(subcommand)]
     action: Action,
 }
@@ -50,6 +52,22 @@ enum Action {
     Start,
     /// Stop a prepared project and keep its containers, networks, and volumes.
     Stop,
+    /// List containers and health for a prepared project.
+    Ps {
+        #[arg(short = 'a', long)]
+        all: bool,
+        services: Vec<String>,
+    },
+    /// Run a command in a running project service.
+    Exec {
+        #[arg(short = 'T', long)]
+        no_tty: bool,
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        interactive: bool,
+        service: String,
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<String>,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -63,6 +81,7 @@ struct Request<'a> {
     version: u32,
     files: &'a [PathBuf],
     env_files: &'a [PathBuf],
+    profiles: &'a [String],
     name: Option<&'a str>,
     format: &'a str,
     execution: bool,
@@ -75,12 +94,18 @@ struct Response {
     config: String,
     project: Option<Value>,
     #[serde(default)]
+    healthchecks: BTreeMap<String, container::HealthOverride>,
+    #[serde(default)]
     error: String,
 }
 
 impl Options {
     pub fn is_config(&self) -> bool {
         matches!(self.action, Action::Config { .. })
+    }
+
+    pub fn reads_prepared(&self) -> bool {
+        matches!(self.action, Action::Ps { .. } | Action::Exec { .. })
     }
 
     pub fn saved_project(&self) -> Result<Option<&str>> {
@@ -93,8 +118,8 @@ impl Options {
             .context("compose start and stop require -p PROJECT")?;
         validate_project(name)?;
         ensure!(
-            self.files.is_empty() && self.env_files.is_empty(),
-            "compose start and stop use saved launches; omit -f and --env-file"
+            self.files.is_empty() && self.env_files.is_empty() && self.profiles.is_empty(),
+            "compose start and stop use saved launches; omit -f, --env-file, and --profile"
         );
         Ok(Some(name))
     }
@@ -102,9 +127,10 @@ impl Options {
     fn load(&self, format: &str, execution: bool) -> Result<Response> {
         let helper = crate::frontend::resolve()?;
         let input = serde_json::to_vec(&Request {
-            version: 1,
+            version: 2,
             files: &self.files,
             env_files: &self.env_files,
+            profiles: &self.profiles,
             name: self.name.as_deref(),
             format,
             execution,
@@ -131,7 +157,12 @@ impl Options {
         );
         let parsed: Response =
             serde_json::from_slice(&output.stdout).context("decode Compose helper response")?;
-        ensure!(parsed.version == 1, "incompatible Compose helper protocol");
+        ensure!(
+            parsed.version == 2,
+            "incompatible Compose helper protocol {} from {}; expected v2, install matching Shert executables",
+            parsed.version,
+            helper.display()
+        );
         ensure!(parsed.error.is_empty(), "{}", parsed.error);
         Ok(parsed)
     }
@@ -148,17 +179,18 @@ impl Options {
         Ok(0)
     }
 
-    pub fn execute(self, root: &Path) -> Result<()> {
+    pub fn execute(self, root: &Path) -> Result<i32> {
         match self.action {
             Action::Up { build, detach } => {
                 let response = self.load("json", true)?;
-                let project: Project =
+                let mut project: Project =
                     serde_json::from_value(response.project.context("missing Compose project")?)?;
-                project.up(root, build, detach)
+                project.healthchecks = response.healthchecks;
+                project.up(root, build, detach)?;
             }
             Action::Down { volumes } => {
                 let name = self.project_name()?;
-                State::down(root, &name, volumes)
+                State::down(root, &name, volumes)?;
             }
             Action::Start | Action::Stop => {
                 let name = self
@@ -172,9 +204,9 @@ impl Options {
                 );
                 runtime::recover_project(root, name)?;
                 if matches!(self.action, Action::Start) {
-                    state.start(root, name)
+                    state.start(root, name)?;
                 } else {
-                    state.stop(root, name)
+                    state.stop(root, name)?;
                 }
             }
             Action::Logs {
@@ -182,10 +214,33 @@ impl Options {
                 ref services,
             } => {
                 let name = self.project_name()?;
-                State::logs(root, &name, follow, services)
+                State::logs(root, &name, follow, services)?;
+            }
+            Action::Ps { all, ref services } => {
+                State::ps(root, &self.project_name()?, all, services)?
+            }
+            Action::Exec {
+                no_tty,
+                interactive,
+                ref service,
+                ref command,
+            } => {
+                let tty = !no_tty
+                    && interactive
+                    && io::stdout().is_terminal()
+                    && io::stdin().is_terminal();
+                return State::exec(
+                    root,
+                    &self.project_name()?,
+                    service,
+                    command,
+                    interactive,
+                    tty,
+                );
             }
             Action::Config { .. } => unreachable!(),
         }
+        Ok(0)
     }
 
     fn project_name(&self) -> Result<String> {
@@ -212,6 +267,8 @@ struct Project {
     networks: BTreeMap<String, ProjectNetwork>,
     #[serde(default)]
     volumes: BTreeMap<String, ProjectVolume>,
+    #[serde(skip)]
+    healthchecks: BTreeMap<String, container::HealthOverride>,
 }
 
 #[derive(Deserialize)]
@@ -364,6 +421,7 @@ struct Desired {
     network: runtime::Network,
     build: Option<LocalBuild>,
     dependencies: Vec<String>,
+    healthy_dependencies: Vec<String>,
 }
 
 struct Prepared {
@@ -374,16 +432,13 @@ struct Prepared {
 }
 
 impl Project {
-    fn up(self, root: &Path, rebuild: bool, detach: bool) -> Result<()> {
+    fn up(mut self, root: &Path, rebuild: bool, detach: bool) -> Result<()> {
         validate_project(&self.name)?;
-        let owner = self.name.as_str();
         let desired = self.desired()?;
+        ensure!(!desired.is_empty(), "no Compose services selected");
         let order = dependency_order(&desired)?;
-        let signals = if detach {
-            None
-        } else {
-            Some(Signals::install()?)
-        };
+        let owner = self.name.as_str();
+        let _signals = Signals::install()?;
         let lock = ProjectLock::new(root, owner)?;
         let mut state = lock.load()?;
         let networks = self
@@ -392,7 +447,10 @@ impl Project {
             .map(|(key, network)| Ok((key.clone(), fingerprint(network)?)))
             .collect::<Result<BTreeMap<_, _>>>()?;
         ensure!(
-            state.networks.is_empty() || state.networks == networks,
+            state
+                .networks
+                .iter()
+                .all(|(name, value)| networks.get(name) == Some(value)),
             "project network definitions changed; run compose down first"
         );
         ensure!(
@@ -424,11 +482,9 @@ impl Project {
                     Err(error) => return Err(error),
                 };
                 if rebuild || missing {
-                    let file = spec.context.join(
-                        spec.dockerfile
-                            .as_deref()
-                            .unwrap_or(Path::new("Dockerfile")),
-                    );
+                    let explicit = spec.dockerfile.as_ref().map(|path| spec.context.join(path));
+                    let file = context::compose_recipe(&spec.context, explicit.as_deref())
+                        .with_context(|| format!("select build file for Compose service {name}"))?;
                     build::build(
                         root,
                         build::Options {
@@ -453,6 +509,11 @@ impl Project {
                 }
             }
         }
+        let healthy_dependencies: BTreeMap<_, _> = desired
+            .iter()
+            .filter(|(_, spec)| !spec.healthy_dependencies.is_empty())
+            .map(|(name, spec)| (name.clone(), spec.healthy_dependencies.clone()))
+            .collect();
         let mut prepared = BTreeMap::new();
         for (name, spec) in desired {
             let reference = &spec.options.reference;
@@ -479,11 +540,17 @@ impl Project {
                 },
             );
         }
+        validate_health_edges(&order, &healthy_dependencies, |name| {
+            prepared
+                .get(name)
+                .is_some_and(|service| service.launch.health.is_some())
+        })?;
 
         // Record intent before touching resources. Authoritative ownership lives
         // with the resources, so retry can find allocations made before a crash.
         state.networks = networks;
         state.order.clone_from(&order);
+        state.healthy_dependencies = healthy_dependencies;
         lock.save(&state)?;
         for (key, network) in &self.networks {
             runtime::network_create_with(
@@ -505,7 +572,7 @@ impl Project {
         }
 
         let mut sessions = Vec::new();
-        let mut containers = Vec::new();
+        let mut containers = BTreeMap::new();
         for name in &order {
             let service = prepared.remove(name).context("missing prepared service")?;
             let position = existing
@@ -522,14 +589,17 @@ impl Project {
                 }
                 other => other,
             };
-            let (id, running) = match prior {
-                Some(view) => (view.id, view.state == runtime::Status::Running),
+            let (id, generation) = match prior {
+                Some(view) => (
+                    view.id,
+                    (view.state == runtime::Status::Running).then_some(view.generation),
+                ),
                 None => {
                     let id =
                         runtime::create(root, false, service.network, service.launch, |path| {
                             image::unpack(root, &service.image, path)
                         })?;
-                    (id, false)
+                    (id, None)
                 }
             };
             if !detach {
@@ -540,32 +610,19 @@ impl Project {
                     runtime::LogMode::Attach { history: false },
                 )?);
             }
-            containers.push((id, running));
+            containers.insert(name.clone(), (id, generation));
         }
-        for (id, running) in &mut containers {
-            if signals.is_some() && INTERRUPTED.load(Ordering::Relaxed) {
-                break;
-            }
-            if !*running {
-                ensure!(
-                    runtime::start(root, id, false)? == 0,
-                    "start Compose container {id} failed"
-                );
-                *running = true;
-            }
-        }
+        let generations = state.start_services(root, &containers)?;
         drop(lock);
         if !detach {
             let result = stream(&mut sessions, true);
             if INTERRUPTED.load(Ordering::Relaxed) {
                 let _lock = ProjectLock::new(root, owner)?;
                 let mut stop_result = Ok(());
-                for (session, (id, running)) in sessions.iter_mut().zip(&containers).rev() {
-                    if !running {
-                        session.done = true;
-                        continue;
-                    }
-                    if let Err(error) = runtime::stop_graceful(root, id, GRACE)
+                for name in order.iter().rev() {
+                    let (id, _) = &containers[name];
+                    if let Err(error) =
+                        runtime::stop_graceful_generation(root, id, GRACE, generations[name])
                         && stop_result.is_ok()
                     {
                         stop_result = Err(error);
@@ -603,7 +660,7 @@ impl Project {
         Ok(())
     }
 
-    fn desired(&self) -> Result<BTreeMap<String, Desired>> {
+    fn desired(&mut self) -> Result<BTreeMap<String, Desired>> {
         let mut resource_names = BTreeSet::new();
         for (key, network) in &self.networks {
             validate_resource(&network.name)?;
@@ -711,13 +768,23 @@ impl Project {
                 .with_context(|| format!("service {name}: volumes"))?;
             runtime::validate_mounts(&mounts)?;
             let mut dependencies = Vec::new();
+            let mut healthy_dependencies = Vec::new();
             for (key, dependency) in service.depends_on {
                 ensure!(
-                    dependency.condition == "service_started"
-                        && dependency.required
+                    matches!(
+                        dependency.condition.as_str(),
+                        "service_started" | "service_healthy"
+                    ) && dependency.required
                         && !dependency.restart,
-                    "service {name}: depends_on {key} requires service_started without restart"
+                    "service {name}: depends_on {key} requires service_started or service_healthy without restart"
                 );
+                ensure!(
+                    self.services.contains_key(&key),
+                    "service {name} requires inactive or missing service {key}"
+                );
+                if dependency.condition == "service_healthy" {
+                    healthy_dependencies.push(key.clone());
+                }
                 dependencies.push(key);
             }
             validate_labels(&service.labels).with_context(|| format!("service {name}"))?;
@@ -749,6 +816,7 @@ impl Project {
                 labels,
                 owner: Some(self.name.clone()),
                 aliases: names,
+                healthcheck: self.healthchecks.remove(name),
                 ..Default::default()
             };
             desired.insert(
@@ -758,6 +826,7 @@ impl Project {
                     network,
                     build: service.build,
                     dependencies,
+                    healthy_dependencies,
                 },
             );
         }
@@ -870,6 +939,75 @@ const GRACE: Duration = Duration::from_secs(10);
 struct State {
     order: Vec<String>,
     networks: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    healthy_dependencies: BTreeMap<String, Vec<String>>,
+}
+
+fn validate_health_edges(
+    order: &[String],
+    edges: &BTreeMap<String, Vec<String>>,
+    has_probe: impl Fn(&str) -> bool,
+) -> Result<()> {
+    let positions: BTreeMap<_, _> = order
+        .iter()
+        .enumerate()
+        .map(|(i, name)| (name, i))
+        .collect();
+    for (service, dependencies) in edges {
+        let position = positions
+            .get(service)
+            .with_context(|| format!("missing Compose service {service}"))?;
+        for dependency in dependencies {
+            ensure!(
+                positions
+                    .get(dependency)
+                    .is_some_and(|index| index < position),
+                "Compose service {service} has invalid saved dependency {dependency}"
+            );
+            ensure!(
+                has_probe(dependency),
+                "Compose service {service} requires healthy {dependency}, which has no enabled health check"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn wait_healthy(root: &Path, id: &str, generation: u64) -> Result<()> {
+    let view = runtime::container_view(root, id)?;
+    let budget = view
+        .launch
+        .health
+        .context("dependency has no enabled health check")?
+        .wait_budget()?;
+    let started = Instant::now();
+    loop {
+        ensure!(!INTERRUPTED.load(Ordering::Relaxed), "startup interrupted");
+        let view = runtime::container_view(root, id)?;
+        ensure!(
+            view.generation == generation,
+            "dependency was replaced or restarted"
+        );
+        ensure!(
+            view.state == runtime::Status::Running,
+            "dependency stopped before becoming healthy (exit {:?})",
+            view.exit_code
+        );
+        if let Some(health) = view.health {
+            match health.status {
+                runtime::HealthStatus::Healthy => return Ok(()),
+                runtime::HealthStatus::Unhealthy => {
+                    bail!("dependency is unhealthy: {}", health.output.trim())
+                }
+                runtime::HealthStatus::Starting => {}
+            }
+        }
+        ensure!(
+            started.elapsed() < budget,
+            "dependency health check deadline elapsed after {budget:?}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 struct ProjectLock {
@@ -944,6 +1082,7 @@ impl State {
     }
 
     fn start(&self, root: &Path, name: &str) -> Result<()> {
+        let _signals = Signals::install()?;
         let services = self.ordered_services(root, name)?;
         let recorded = self.order.iter().collect::<BTreeSet<_>>();
         ensure!(
@@ -967,25 +1106,68 @@ impl State {
             runtime::validate_launch(&view.launch)
                 .with_context(|| format!("validate saved launch for Compose service {service}"))?;
         }
-        let mut started = Vec::new();
-        for (service, view) in &services {
-            if view.state == runtime::Status::Running {
-                continue;
-            }
-            match runtime::start_generation(root, &view.id) {
-                Ok(generation) => {
-                    started.push((service.as_str(), view.id.as_str(), Some(generation)))
-                }
-                Err(error) => {
-                    let error = error.context(format!("start Compose service {service}"));
-                    return match Self::stop_services(root, started.into_iter().rev()) {
-                        Ok(()) => Err(error),
-                        Err(cleanup) => Err(error.context(format!("rollback failed: {cleanup:#}"))),
-                    };
-                }
-            }
-        }
+        validate_health_edges(&self.order, &self.healthy_dependencies, |name| {
+            services
+                .iter()
+                .any(|(service, view)| service == name && view.launch.health.is_some())
+        })?;
+        let containers = services
+            .into_iter()
+            .map(|(service, view)| {
+                (
+                    service,
+                    (
+                        view.id,
+                        (view.state == runtime::Status::Running).then_some(view.generation),
+                    ),
+                )
+            })
+            .collect();
+        self.start_services(root, &containers)?;
         Ok(())
+    }
+
+    fn start_services(
+        &self,
+        root: &Path,
+        containers: &BTreeMap<String, (String, Option<u64>)>,
+    ) -> Result<BTreeMap<String, u64>> {
+        let mut started = Vec::new();
+        let mut generations = BTreeMap::new();
+        let result = (|| {
+            for name in &self.order {
+                ensure!(
+                    !INTERRUPTED.load(Ordering::Relaxed),
+                    "Compose startup interrupted"
+                );
+                if let Some(dependencies) = self.healthy_dependencies.get(name) {
+                    for dep in dependencies {
+                        let (id, _) = &containers[dep];
+                        wait_healthy(root, id, generations[dep]).with_context(|| {
+                            format!("start Compose service {name}: waiting for healthy {dep}")
+                        })?;
+                    }
+                }
+                let (id, running) = &containers[name];
+                let generation = if let Some(generation) = running {
+                    *generation
+                } else {
+                    let generation = runtime::start_generation(root, id)
+                        .with_context(|| format!("start Compose service {name}"))?;
+                    started.push((name.as_str(), id.as_str(), Some(generation)));
+                    generation
+                };
+                generations.insert(name.clone(), generation);
+            }
+            Ok(generations)
+        })();
+        match result {
+            Ok(generations) => Ok(generations),
+            Err(error) => match Self::stop_services(root, started.into_iter().rev()) {
+                Ok(()) => Err(error),
+                Err(cleanup) => Err(error.context(format!("rollback failed: {cleanup:#}"))),
+            },
+        }
     }
 
     fn stop(&self, root: &Path, name: &str) -> Result<()> {
@@ -1060,7 +1242,7 @@ impl State {
     }
 
     fn owned_services(root: &Path, name: &str) -> Result<Vec<(String, runtime::ContainerView)>> {
-        Ok(runtime::container_views(root)?
+        Ok(runtime::project_container_views(root, name)?
             .into_iter()
             .filter_map(|view| {
                 if view.launch.metadata.owner.as_deref() != Some(name) {
@@ -1074,6 +1256,63 @@ impl State {
                 Some((service.clone(), view))
             })
             .collect())
+    }
+
+    fn ps(root: &Path, name: &str, all: bool, selected: &[String]) -> Result<()> {
+        let mut services = Self::owned_services(root, name)?;
+        services.sort_by(|(left, _), (right, _)| left.cmp(right));
+        for name in selected {
+            ensure!(
+                services.iter().any(|(service, _)| service == name),
+                "unknown Compose service {name}"
+            );
+        }
+        println!("NAME\tSERVICE\tSTATE\tHEALTH\tEXIT CODE");
+        for (service, view) in services {
+            if (!all && view.state != runtime::Status::Running)
+                || (!selected.is_empty() && !selected.contains(&service))
+            {
+                continue;
+            }
+            let state = format!("{:?}", view.state).to_ascii_lowercase();
+            let health = view
+                .health
+                .map_or_else(|| "-".into(), |health| health.status.to_string());
+            let exit = view
+                .exit_code
+                .map_or_else(|| "-".into(), |code| code.to_string());
+            println!(
+                "{}\t{service}\t{state}\t{health}\t{exit}",
+                view.launch.name.as_deref().unwrap_or(&view.id)
+            );
+        }
+        Ok(())
+    }
+
+    fn exec(
+        root: &Path,
+        name: &str,
+        service: &str,
+        command: &[String],
+        interactive: bool,
+        tty: bool,
+    ) -> Result<i32> {
+        let services = Self::owned_services(root, name)?;
+        let mut matching = services
+            .iter()
+            .filter(|(candidate, _)| candidate == service);
+        let (_, view) = matching
+            .next()
+            .with_context(|| format!("unknown Compose service {service}"))?;
+        ensure!(
+            matching.next().is_none(),
+            "ambiguous Compose service {service}"
+        );
+        ensure!(
+            view.state == runtime::Status::Running,
+            "Compose service {service} is not running"
+        );
+        runtime::exec(root, &view.id, command, interactive, tty)
     }
 
     fn logs(root: &Path, name: &str, follow: bool, services: &[String]) -> Result<()> {
@@ -1227,10 +1466,45 @@ mod tests {
                 &["-p", "../demo"],
                 &["-p", "demo", "-f", "compose.yaml"],
                 &["-p", "demo", "--env-file", "test.env"],
+                &["-p", "demo", "--profile", "debug"],
             ] {
                 assert!(parse(args).saved_project().is_err());
             }
         }
+    }
+
+    #[test]
+    fn exec_passes_flags_after_the_command_as_arguments() -> Result<()> {
+        let options = ComposeCli::try_parse_from([
+            "compose",
+            "-p",
+            "demo",
+            "exec",
+            "-T",
+            "--interactive=false",
+            "web",
+            "/fixture",
+            "--profile",
+            "--interactive=true",
+            "-f",
+        ])?
+        .options;
+        let Action::Exec {
+            no_tty,
+            interactive,
+            service,
+            command,
+        } = options.action
+        else {
+            panic!("expected compose exec");
+        };
+        assert!(no_tty && !interactive && service == "web");
+        assert_eq!(
+            command,
+            ["/fixture", "--profile", "--interactive=true", "-f"]
+        );
+        assert!(options.profiles.is_empty());
+        Ok(())
     }
 
     #[test]

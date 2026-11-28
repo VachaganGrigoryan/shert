@@ -4,7 +4,7 @@
 
 M1–M4 passed on FreeBSD 15.1 `amd64` and `arm64`. Each guest ran all four gates with the same release binary pair. The commands, exit statuses, and binary digests are in `artifacts/m4/freebsd-{arm64,amd64}/final-gates.log`. [M4 verification record](M4-VALIDATION.md#verification-record)
 
-M4.1 passed the FreeBSD package and boot integration gates on both architectures. M4.2 is next and expands local builds and native Compose before M5. Installation instructions, examples, and release notes lead with `shert`, `Shertfile`, and `shert compose`. [M4.1 verification record](M4.1-VALIDATION.md#verification-record) · [Compatibility matrix](COMPATIBILITY.md) · [Build workflows](../README.md)
+M4.2 passed the FreeBSD native build, Compose, and reboot gates on both architectures. M5 native macOS is next. [M4.2 verification record](M4.2-VALIDATION.md#verification-record) · [Compatibility matrix](COMPATIBILITY.md) · [Build workflows](../README.md)
 
 FreeBSD 15.1 on `amd64` and `arm64` is the initial validation target. FreeBSD provides jails, VNET networking, and official OCI images for both architectures. Podman, Buildah, and `ocijail` provide reference implementations for comparison with Shert. [FreeBSD Handbook](https://docs.freebsd.org/en/books/handbook/containers/) · [OCI FreeBSD runtime configuration](https://github.com/opencontainers/runtime-spec/blob/v1.3.0/config-freebsd.md)
 
@@ -41,10 +41,10 @@ FreeBSD 15.1 on `amd64` and `arm64` is the initial validation target. FreeBSD pr
 
 ## M4.2 Native build and Compose compatibility
 
-**Planned.** Extend local builds and native Compose on the M4.1 packaged installation.
+**Verified.** The installed package, boot-managed dependency checks, and M1–M4 regressions passed on FreeBSD 15.1 `arm64` and `amd64`. [Verification record](M4.2-VALIDATION.md#verification-record)
 
 1. **Expand the build contract.** Support local `COPY --chmod`, numeric `COPY --chown`, `SHELL`, and image `HEALTHCHECK`. Complete targeted tests of the existing `ENTRYPOINT`, `USER`, `EXPOSE`, and `LABEL` implementations. In native Compose, discover a lone `Shertfile`. Keep `Dockerfile` precedence when both files exist, and honor an explicitly selected build file first. [Dockerfile reference](https://docs.docker.com/reference/dockerfile/)
-2. **Operate and monitor services.** Add native `shert compose ps` and `exec`, profile selection, and `depends_on` with `condition: service_healthy`. Wait for the dependency in both `up` and boot-managed `start`, and surface a diagnostic if it fails to become healthy. Report health in `ps` and propagate the workload's exit status from `exec`. [Compose service specification](https://docs.docker.com/reference/compose-file/services/)
+2. **Operate and monitor services.** Add native `shert compose ps` and `exec`, profile selection, and `depends_on` with `condition: service_healthy`. Use image health checks or Compose `healthcheck:` overrides. Wait for the dependency in `up` and boot-managed `start`. Report health in `ps` and propagate the workload's exit status from `exec`. [Compose service specification](https://docs.docker.com/reference/compose-file/services/)
 3. **Gate on both architectures.** On FreeBSD 15.1 `amd64` and `arm64`, build and run a native stack from a `Shertfile`. Exercise file selection, delayed and failing health checks, inactive profiles, service recreation, `ps`, and `exec`. Reboot a boot-managed project and verify dependency ordering and volume persistence. Rerun M1–M4 with the matching release binaries, including the existing stock-client workflow with preloaded native images.
 
 ### FreeBSD follow-ups after M4.2

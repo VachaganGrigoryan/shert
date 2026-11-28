@@ -842,7 +842,7 @@ fn bridge_group(lease: &Lease) -> String {
 
 pub(super) fn configure_jail(lease: &Lease, jail: &str, epair: &str, lock: &File) -> Result<()> {
     let command = |binary: &str, args: &[&str]| locked_command(binary, args, Some(lock));
-    command(IFCONFIG, &["-j", jail, "lo0", "up"])?;
+    command(IFCONFIG, &["-j", jail, "lo0", "inet", "127.0.0.1/8", "up"])?;
     command(
         IFCONFIG,
         &[

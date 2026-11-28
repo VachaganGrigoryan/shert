@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"path"
 	"sort"
 	"strconv"
@@ -14,11 +15,13 @@ import (
 	"github.com/moby/buildkit/frontend/dockerfile/linter"
 	"github.com/moby/buildkit/frontend/dockerfile/parser"
 	"github.com/moby/buildkit/frontend/dockerfile/shell"
+	dockerspec "github.com/moby/docker-image-spec/specs-go/v1"
 	"github.com/moby/patternmatcher"
 	"github.com/moby/patternmatcher/ignorefile"
+	mode "github.com/tonistiigi/dchapes-mode"
 )
 
-const protocolVersion = 3
+const protocolVersion = 4
 
 type request struct {
 	Version       int               `json:"version"`
@@ -32,6 +35,8 @@ type request struct {
 	Platform      string            `json:"platform"`
 	Stage         int               `json:"stage"`
 	InheritedArgs map[string]string `json:"inherited_args"`
+	SymbolicMode  string            `json:"symbolic_mode"`
+	InputModes    []uint16          `json:"input_modes"`
 }
 
 type response struct {
@@ -42,17 +47,27 @@ type response struct {
 	Instructions *[]instruction    `json:"instructions,omitempty"`
 	Included     *[]string         `json:"included,omitempty"`
 	Unused       []string          `json:"unused_build_args,omitempty"`
+	Modes        map[uint16]uint16 `json:"modes,omitempty"`
 	Error        string            `json:"error,omitempty"`
 }
 
 type instruction struct {
-	Op      string            `json:"op"`
-	Line    int               `json:"line"`
-	Args    []string          `json:"args"`
-	Shell   bool              `json:"shell,omitempty"`
-	From    string            `json:"from,omitempty"`
-	RunArgs map[string]string `json:"run_args,omitempty"`
-	Mounts  []mount           `json:"mounts,omitempty"`
+	Op           string                        `json:"op"`
+	Line         int                           `json:"line"`
+	Args         []string                      `json:"args"`
+	Shell        bool                          `json:"shell,omitempty"`
+	From         string                        `json:"from,omitempty"`
+	RunArgs      map[string]string             `json:"run_args,omitempty"`
+	Mounts       []mount                       `json:"mounts,omitempty"`
+	Mode         *uint16                       `json:"mode,omitempty"`
+	SymbolicMode string                        `json:"symbolic_mode,omitempty"`
+	Owner        *copyOwner                    `json:"owner,omitempty"`
+	Health       *dockerspec.HealthcheckConfig `json:"health,omitempty"`
+}
+
+type copyOwner struct {
+	UID uint32 `json:"uid"`
+	GID uint32 `json:"gid"`
 }
 
 type stageInfo struct {
@@ -116,6 +131,9 @@ func handleRequest(input io.Reader) (response, error) {
 	case "ignore":
 		included, err := filterPaths(req.Patterns, req.Paths)
 		return response{Included: &included}, err
+	case "modes":
+		resolved, err := resolveModes(req.SymbolicMode, req.InputModes)
+		return response{Modes: resolved}, err
 	default:
 		return response{}, fmt.Errorf("unsupported operation %q", req.Operation)
 	}
@@ -241,20 +259,31 @@ func parseInstructions(recipe string) ([]instructions.Stage, []instructions.ArgC
 	}
 	for _, node := range parsed.AST.Children {
 		op := strings.ToUpper(node.Value)
-		var acceptedFlag string
+		var acceptedFlags []string
 		switch op {
 		case "FROM":
-			acceptedFlag = "--platform="
+			acceptedFlags = []string{"--platform="}
 		case "COPY":
-			acceptedFlag = "--from="
+			acceptedFlags = []string{"--from=", "--chmod=", "--chown="}
 		case "RUN":
-			acceptedFlag = "--mount="
-		case "ARG", "WORKDIR", "ENV", "CMD", "ENTRYPOINT", "USER", "EXPOSE", "LABEL":
+			acceptedFlags = []string{"--mount="}
+		case "HEALTHCHECK":
+			if node.Next != nil && !strings.EqualFold(node.Next.Value, "NONE") {
+				acceptedFlags = []string{"--interval=", "--timeout=", "--start-period=", "--start-interval=", "--retries="}
+			}
+		case "ARG", "WORKDIR", "ENV", "CMD", "ENTRYPOINT", "USER", "EXPOSE", "LABEL", "SHELL":
 		default:
 			return nil, nil, fmt.Errorf("line %d: %s is unsupported", node.StartLine, op)
 		}
 		for _, flag := range node.Flags {
-			if acceptedFlag == "" || !strings.HasPrefix(flag, acceptedFlag) || flag == acceptedFlag {
+			accepted := false
+			for _, prefix := range acceptedFlags {
+				if value, ok := strings.CutPrefix(flag, prefix); ok && value != "" {
+					accepted = true
+					break
+				}
+			}
+			if !accepted {
 				return nil, nil, fmt.Errorf("line %d: %s option %q is unsupported", node.StartLine, op, flag)
 			}
 		}
@@ -363,6 +392,10 @@ func resolveInstructions(stage instructions.Stage, req request, globals map[stri
 			expanded, _, err := lexer.ProcessWord(word, currentEnv)
 			return expanded, err
 		}
+		hadMode, hadOwner := false, false
+		if copy, ok := cmd.(*instructions.CopyCommand); ok {
+			hadMode, hadOwner = copy.Chmod != "", copy.Chown != ""
+		}
 		if expandable, ok := cmd.(instructions.SupportsSingleWordExpansion); ok {
 			if err := expandable.Expand(expand); err != nil {
 				return nil, nil, fmt.Errorf("line %d: %s: %w", step.Line, step.Op, err)
@@ -390,6 +423,32 @@ func resolveInstructions(stage instructions.Stage, req request, globals map[stri
 			step.Args, step.Shell = typed.CmdLine, typed.PrependShell
 		case *instructions.CopyCommand:
 			step.Args, step.From = append(typed.SourcePaths, typed.DestPath), typed.From
+			if hadMode {
+				if bits, err := strconv.ParseUint(typed.Chmod, 8, 12); err == nil {
+					permission := uint16(bits)
+					step.Mode = &permission
+				} else if _, err := mode.ParseWithUmask(typed.Chmod, 0); err != nil {
+					return nil, nil, fmt.Errorf("line %d: invalid COPY --chmod %q: %w", step.Line, typed.Chmod, err)
+				} else {
+					step.SymbolicMode = typed.Chmod
+				}
+			}
+			if hadOwner {
+				owner, err := parseCopyOwner(typed.Chown)
+				if err != nil {
+					return nil, nil, fmt.Errorf("line %d: COPY --chown: %w", step.Line, err)
+				}
+				step.Owner = &owner
+			}
+		case *instructions.ShellCommand:
+			step.Args = typed.Shell
+		case *instructions.HealthCheckCommand:
+			step.Health = typed.Health
+			for _, argument := range step.Health.Test {
+				if strings.ContainsRune(argument, 0) {
+					return nil, nil, fmt.Errorf("line %d: HEALTHCHECK argument contains a NUL byte", step.Line)
+				}
+			}
 		case *instructions.UserCommand:
 			step.Args = []string{typed.User}
 		case *instructions.ExposeCommand:
@@ -434,6 +493,66 @@ func resolveInstructions(stage instructions.Stage, req request, globals map[stri
 		result = append(result, step)
 	}
 	return result, args, nil
+}
+
+func parseCopyOwner(text string) (copyOwner, error) {
+	parse := func(id string) (uint32, error) {
+		value, err := strconv.ParseUint(id, 10, 32)
+		if err != nil || value == uint64(^uint32(0)) {
+			return 0, fmt.Errorf("expected a numeric UID or GID, got %q", id)
+		}
+		return uint32(value), nil
+	}
+	uidText, gidText, pair := strings.Cut(text, ":")
+	uid, err := parse(uidText)
+	if err != nil {
+		return copyOwner{}, err
+	}
+	gid := uid
+	if pair {
+		gid, err = parse(gidText)
+	}
+	return copyOwner{UID: uid, GID: gid}, err
+}
+
+// The helper receives only unique Unix permission bits with bit 12 indicating
+// directory type. This preserves the symbolic X rule without any path access.
+func resolveModes(expression string, inputs []uint16) (map[uint16]uint16, error) {
+	set, err := mode.ParseWithUmask(expression, 0)
+	if err != nil {
+		return nil, err
+	}
+	result := make(map[uint16]uint16, len(inputs))
+	for _, input := range inputs {
+		if input > 0o17777 {
+			return nil, fmt.Errorf("invalid COPY source mode: %#o", input)
+		}
+		value := os.FileMode(input & 0o777)
+		for _, flag := range []struct {
+			bit  uint16
+			mode os.FileMode
+		}{
+			{0o4000, os.ModeSetuid}, {0o2000, os.ModeSetgid},
+			{0o1000, os.ModeSticky}, {0o10000, os.ModeDir},
+		} {
+			if input&flag.bit != 0 {
+				value |= flag.mode
+			}
+		}
+		value = set.Apply(value)
+		bits := uint16(value.Perm())
+		if value&os.ModeSetuid != 0 {
+			bits |= 0o4000
+		}
+		if value&os.ModeSetgid != 0 {
+			bits |= 0o2000
+		}
+		if value&os.ModeSticky != 0 {
+			bits |= 0o1000
+		}
+		result[input] = bits
+	}
+	return result, nil
 }
 
 func resolveMount(spec *instructions.Mount) (mount, error) {

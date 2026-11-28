@@ -13,6 +13,7 @@ use std::{
 };
 
 pub(crate) mod doctor;
+mod health;
 mod host;
 mod launch;
 mod lifecycle;
@@ -22,7 +23,9 @@ mod relay;
 mod streams;
 mod volume;
 
+pub use health::{HealthSpec, HealthStatus, HealthView, health_probe};
 pub use launch::jail_launch;
+pub(crate) use lifecycle::project_container_views;
 pub use lifecycle::{
     ContainerView, Launch, LaunchMetadata, PreparedContainer, attach, container_view,
     container_views, create, exec, kill, prepare_run, ps, restart, spawn_exec, start,
@@ -140,6 +143,8 @@ struct Record {
     finished: Option<u64>,
     #[serde(default)]
     generation: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    health: Option<HealthView>,
 }
 
 impl Record {
@@ -232,6 +237,7 @@ impl Instance {
             started: None,
             finished: None,
             generation: 0,
+            health: None,
         }
         .save(&directory)?;
         File::open(&instances)?.sync_all()?;
@@ -846,7 +852,7 @@ fn wait_for_payload(
     child: &mut Child,
     signals: &host::Signals,
     instance: &Instance,
-    mut handle: impl FnMut(&mut Child) -> Result<()>,
+    mut handle: impl FnMut(&mut Child, bool) -> Result<()>,
 ) -> Result<i32> {
     use std::os::unix::process::ExitStatusExt;
     loop {
@@ -857,6 +863,7 @@ fn wait_for_payload(
                 .unwrap_or(125));
         }
         if signals.pending() {
+            handle(child, true)?;
             let cleanup_result = instance.with_resources(|state, action| {
                 cleanup(&instance.directory, &instance.rootfs, action, state)
             });
@@ -870,7 +877,7 @@ fn wait_for_payload(
                 .or_else(|| status.signal().map(|n| 128 + n))
                 .unwrap_or(125));
         }
-        handle(child)?;
+        handle(child, false)?;
         thread::sleep(Duration::from_millis(20));
     }
 }

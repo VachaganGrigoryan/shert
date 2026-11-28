@@ -57,6 +57,8 @@ struct Request<'a> {
     platform: &'a str,
     stage: usize,
     inherited_args: Option<&'a BTreeMap<String, String>>,
+    symbolic_mode: &'a str,
+    input_modes: &'a [u16],
 }
 
 #[derive(Deserialize)]
@@ -72,6 +74,8 @@ struct Response {
     included: Vec<String>,
     #[serde(default)]
     unused_build_args: Vec<String>,
+    #[serde(default)]
+    modes: BTreeMap<u16, u16>,
     #[serde(default)]
     error: String,
 }
@@ -90,6 +94,14 @@ struct Instruction {
     run_args: BTreeMap<String, String>,
     #[serde(default)]
     mounts: Vec<BuildMount>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mode: Option<u16>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    symbolic_mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    owner: Option<context::CopyOwner>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    health: Option<image::HealthConfig>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -163,15 +175,20 @@ fn call_frontend(helper: &Path, request: Request<'_>) -> Result<Response> {
         serde_json::from_slice(&output.stdout).context("decode Dockerfile helper response")?;
     ensure!(
         response.version == PROTOCOL,
-        "incompatible Dockerfile helper protocol"
+        "incompatible Dockerfile helper protocol v{} (expected v{PROTOCOL}); install matching Shert binaries",
+        response.version
     );
     ensure!(response.error.is_empty(), "{}", response.error);
     Ok(response)
 }
 
-fn shell_args(mut args: Vec<String>, shell: bool) -> Vec<String> {
+fn shell_args(mut args: Vec<String>, shell: bool, configured: &[String]) -> Vec<String> {
     if shell {
-        let mut argv = vec!["/bin/sh".to_string(), "-c".to_string()];
+        let mut argv = if configured.is_empty() {
+            vec!["/bin/sh".to_string(), "-c".to_string()]
+        } else {
+            configured.to_vec()
+        };
         argv.append(&mut args);
         argv
     } else {
@@ -200,7 +217,7 @@ fn finish<T>(result: Result<T>, cleanup: Result<()>) -> Result<T> {
     }
 }
 
-const PROTOCOL: u32 = 3;
+pub(crate) const PROTOCOL: u32 = 4;
 const DEFAULT_PATH: &str = "PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin";
 
 type Variables = BTreeMap<String, String>;
@@ -486,11 +503,9 @@ impl Build<'_> {
         let mut needed: BTreeMap<&str, InputUses<'_>> = BTreeMap::new();
         for step in instructions {
             if step.op == "COPY" {
-                needed
-                    .entry(step.from.as_str())
-                    .or_default()
-                    .copies
-                    .push(&step.args);
+                let uses = needed.entry(step.from.as_str()).or_default();
+                uses.copies.push(&step.args);
+                uses.preserve_special |= step.owner.is_some() || !step.symbolic_mode.is_empty();
             }
             for bind in step.mounts.iter().filter(|spec| spec.kind == "bind") {
                 needed
@@ -627,7 +642,17 @@ impl Build<'_> {
         })?
         .included;
         let paths = context::snapshot_paths(&included, &uses.copies, &uses.mounts)?;
-        context::copy(source, &dest, &paths, "/", &[".".into(), "/".into()])?;
+        context::copy(
+            source,
+            &dest,
+            &paths,
+            "/",
+            &[".".into(), "/".into()],
+            &context::CopyAttributes {
+                preserve_special: uses.preserve_special,
+                ..Default::default()
+            },
+        )?;
         let digest = context::snapshot_digest(&dest)?;
         Ok(Source {
             path: dest,
@@ -695,16 +720,36 @@ impl Build<'_> {
                 let source = inputs
                     .get(step.from.as_str())
                     .context("missing COPY input")?;
+                let mode = if let Some(bits) = step.mode {
+                    context::CopyMode::Octal(bits)
+                } else if step.symbolic_mode.is_empty() {
+                    context::CopyMode::Preserve
+                } else {
+                    let inputs = context::copy_modes(&source.path, &source.paths, &step.args)?;
+                    let result = frontend(Request {
+                        version: PROTOCOL,
+                        operation: "modes",
+                        symbolic_mode: &step.symbolic_mode,
+                        input_modes: &inputs,
+                        ..Request::default()
+                    })?;
+                    context::CopyMode::Symbolic(result.modes)
+                };
                 context::copy(
                     &source.path,
                     &instance.rootfs,
                     &source.paths,
                     &config.workdir,
                     &step.args,
+                    &context::CopyAttributes {
+                        mode,
+                        owner: step.owner,
+                        ..Default::default()
+                    },
                 )?;
             }
             "RUN" => {
-                let args = shell_args(step.args.clone(), step.shell);
+                let args = shell_args(step.args.clone(), step.shell, &config.shell);
                 let env =
                     step.run_args
                         .iter()
@@ -723,14 +768,30 @@ impl Build<'_> {
                 ensure!(status == 0, "RUN exited with status {status}");
             }
             "CMD" => {
-                config.cmd = shell_args(step.args.clone(), step.shell);
+                config.cmd = shell_args(step.args.clone(), step.shell, &config.shell);
                 *cmd_set = true;
             }
             "ENTRYPOINT" => {
-                config.entrypoint = shell_args(step.args.clone(), step.shell);
+                config.entrypoint = shell_args(step.args.clone(), step.shell, &config.shell);
                 if !*cmd_set {
                     config.cmd.clear();
                 }
+            }
+            "SHELL" => {
+                ensure!(
+                    step.args
+                        .first()
+                        .is_some_and(|executable| !executable.is_empty()),
+                    "SHELL requires a nonempty executable"
+                );
+                config.shell.clone_from(&step.args);
+            }
+            "HEALTHCHECK" => {
+                config.healthcheck = Some(
+                    step.health
+                        .clone()
+                        .context("missing HEALTHCHECK configuration")?,
+                );
             }
             "USER" => config.user = one_arg(step)?.to_owned(),
             "LABEL" => {
@@ -853,6 +914,7 @@ impl Build<'_> {
 struct InputUses<'a> {
     copies: Vec<&'a [String]>,
     mounts: Vec<&'a str>,
+    preserve_special: bool,
 }
 
 struct Source {
