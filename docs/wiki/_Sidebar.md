@@ -1,0 +1,6 @@
+- [Home](https://github.com/VachaganGrigoryan/shert/wiki/Home)
+- [Install and Upgrade](https://github.com/VachaganGrigoryan/shert/wiki/Install-and-Upgrade)
+- [Build and Run](https://github.com/VachaganGrigoryan/shert/wiki/Build-and-Run)
+- [Networking and Compose](https://github.com/VachaganGrigoryan/shert/wiki/Networking-and-Compose)
+- [Compatibility](https://github.com/VachaganGrigoryan/shert/blob/main/docs/COMPATIBILITY.md)
+- [Releases](https://github.com/VachaganGrigoryan/shert/releases)
