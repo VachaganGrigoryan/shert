@@ -1,11 +1,16 @@
 # FreeBSD releases
 
 The [FreeBSD release workflow](../.github/workflows/release-freebsd.yml) builds
-and smoke-tests native FreeBSD 15.1 packages for amd64 and arm64. Each package
-is built and tested inside a matching guest. The smoke guest receives the
-package and verification data, so it does not depend on installed Rust or Go
-toolchains. The smoke runs a native scratch image with the installed Shert
-binaries and checks that the jail is cleaned up.
+and smoke-tests native FreeBSD 15.1 packages for amd64 and arm64. The amd64
+build runs in a matching FreeBSD guest. A GitHub-hosted Ubuntu runner
+cross-compiles the arm64 engine and frontend with pinned toolchains and a
+FreeBSD 15.1 sysroot. A matching FreeBSD arm64 guest runs the native Rust
+tests and creates the package. Each Actions job has a ten-minute limit.
+
+Each architecture has a separate fresh FreeBSD guest for its smoke test.
+The guest receives the package and verification data and runs a native
+scratch image with the installed Shert binaries. It also checks that the jail
+is cleaned up. Both package smoke tests must pass before the draft job runs.
 
 ## Validate a candidate
 

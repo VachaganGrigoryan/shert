@@ -6,12 +6,16 @@ fail() {
 	exit 1
 }
 
-[ "$#" -eq 5 ] || fail "usage: sh release-guest.sh build|smoke ARCH VERSION COMMIT DIRECTORY"
+[ "$#" -ge 5 ] || fail "usage: sh release-guest.sh build|pack|smoke ARCH VERSION COMMIT DIRECTORY [PAIR_DIRECTORY]"
 mode=$1
 arch=$2
 version=$3
 commit=$4
 directory=$5
+case "$mode:$#" in
+	build:5|smoke:5|pack:6) ;;
+	*) fail "unexpected release guest arguments" ;;
+esac
 
 [ "$(uname -s)" = FreeBSD ] && [ "$(id -u)" -eq 0 ] ||
 	fail "run as root on a FreeBSD guest"
@@ -69,6 +73,18 @@ write_receipt() {
 	printf '%s %s %s %s\n' "$commit" "$arch" "$version" "$1" > "$2"
 }
 
+package_pair() {
+	pair=$1
+	[ "$("$pair/shert" version)" = "shert $version" ] ||
+		fail "built engine version differs from $version"
+	mkdir "$work/package"
+	sh packaging/freebsd/package.sh "$pair" "$work/package"
+	mv "$work/package/shert-$version.pkg" "$package_path"
+	[ "$(pkg query -F "$package_path" '%n %v')" = "shert $version" ] ||
+		fail "package manifest version differs from $version"
+	write_receipt "$(sha256 -q "$package_path")" "$directory/package.receipt"
+}
+
 check_runtime() {
 	shert=/usr/local/bin/shert
 	[ -x "$shert" ] && [ -x /usr/local/bin/shert-frontend ] ||
@@ -118,14 +134,17 @@ case "$mode" in
 		go test -mod=readonly ./...
 		cargo build --release --locked
 		go build -mod=readonly -trimpath -o "$CARGO_TARGET_DIR/release/shert-frontend" ./cmd/shert-dockerfile
-		[ "$("$CARGO_TARGET_DIR/release/shert" version)" = "shert $version" ] ||
-			fail "built engine version differs from $version"
-		mkdir "$work/package"
-		sh packaging/freebsd/package.sh "$CARGO_TARGET_DIR/release" "$work/package"
-		mv "$work/package/shert-$version.pkg" "$package_path"
-		[ "$(pkg query -F "$package_path" '%n %v')" = "shert $version" ] ||
-			fail "package manifest version differs from $version"
-		write_receipt "$(sha256 -q "$package_path")" "$directory/package.receipt"
+		package_pair "$CARGO_TARGET_DIR/release"
+		;;
+	pack)
+		[ "$arch" = arm64 ] || fail "cross-built pairs are only used for arm64"
+		bootstrap_pkg
+		freebsd-version -ku
+		pair_directory=$(CDPATH= cd -- "$6" && pwd -P)
+		chmod 0755 "$pair_directory/shert" "$pair_directory/shert-frontend" \
+			"$pair_directory/shert-release-tests"
+		"$pair_directory/shert-release-tests"
+		package_pair "$pair_directory"
 		;;
 	smoke)
 		bootstrap_pkg
@@ -140,5 +159,4 @@ case "$mode" in
 		check_runtime
 		write_receipt "$hash" "$directory/smoke.receipt"
 		;;
-	*) fail "expected build or smoke" ;;
 esac

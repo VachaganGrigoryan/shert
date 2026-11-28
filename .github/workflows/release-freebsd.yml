@@ -51,21 +51,12 @@ jobs:
           fi
           printf 'commit=%s\nversion=%s\n' "$commit" "$version" >> "$GITHUB_OUTPUT"
 
-  build:
-    name: Build FreeBSD 15.1 ${{ matrix.arch }}
+  build-amd64:
+    name: Build native FreeBSD 15.1 amd64
     needs: source
     runs-on: ubuntu-24.04
-    timeout-minutes: 150
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: amd64
-            vm_arch: x86_64
-          - arch: arm64
-            vm_arch: aarch64
+    timeout-minutes: 10
     env:
-      SHERT_RELEASE_ARCH: ${{ matrix.arch }}
       SHERT_RELEASE_COMMIT: ${{ needs.source.outputs.commit }}
       SHERT_RELEASE_VERSION: ${{ needs.source.outputs.version }}
     steps:
@@ -77,16 +68,78 @@ jobs:
         uses: vmactions/freebsd-vm@811efaaac0668df8bfb8308c3ec997b5ab50037b # v1.6.0
         with:
           release: '15.1'
-          arch: ${{ matrix.vm_arch }}
+          arch: x86_64
           sync: rsync
           copyback: true
-          envs: SHERT_RELEASE_ARCH SHERT_RELEASE_COMMIT SHERT_RELEASE_VERSION
+          envs: SHERT_RELEASE_COMMIT SHERT_RELEASE_VERSION
           run: |
-            sh packaging/freebsd/release-guest.sh build "$SHERT_RELEASE_ARCH" \
+            sh packaging/freebsd/release-guest.sh build amd64 \
               "$SHERT_RELEASE_VERSION" "$SHERT_RELEASE_COMMIT" artifacts/release/package
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
-          name: freebsd-${{ matrix.arch }}-package
+          name: freebsd-amd64-package
+          path: artifacts/release/package/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 30
+
+  cross-arm64:
+    name: Compile FreeBSD 15.1 arm64 binaries
+    needs: source
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ needs.source.outputs.commit }}
+          persist-credentials: false
+      - name: Build FreeBSD arm64 engine, frontend, and tests
+        run: |
+          if ! command -v clang >/dev/null || ! command -v ld.lld >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends clang lld
+          fi
+          sh packaging/freebsd/cross-arm64.sh artifacts/release/arm64-pair
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: arm64-cross-binaries
+          path: artifacts/release/arm64-pair/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+  package-arm64:
+    name: Test and package in FreeBSD 15.1 arm64
+    needs: [source, cross-arm64]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      SHERT_RELEASE_COMMIT: ${{ needs.source.outputs.commit }}
+      SHERT_RELEASE_VERSION: ${{ needs.source.outputs.version }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ needs.source.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: arm64-cross-binaries
+          path: artifacts/release/arm64-pair
+      - name: Run native tests and create the arm64 package
+        uses: vmactions/freebsd-vm@811efaaac0668df8bfb8308c3ec997b5ab50037b # v1.6.0
+        with:
+          release: '15.1'
+          arch: aarch64
+          sync: rsync
+          copyback: true
+          envs: SHERT_RELEASE_COMMIT SHERT_RELEASE_VERSION
+          run: |
+            sh packaging/freebsd/release-guest.sh pack arm64 \
+              "$SHERT_RELEASE_VERSION" "$SHERT_RELEASE_COMMIT" artifacts/release/package \
+              artifacts/release/arm64-pair
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: freebsd-arm64-package
           path: artifacts/release/package/
           if-no-files-found: error
           overwrite: true
@@ -94,9 +147,9 @@ jobs:
 
   smoke:
     name: Install on fresh FreeBSD 15.1 ${{ matrix.arch }}
-    needs: [source, build]
+    needs: [source, build-amd64, package-arm64]
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
