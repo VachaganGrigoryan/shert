@@ -3,6 +3,7 @@
 #define _DARWIN_C_SOURCE
 #endif
 
+#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -143,7 +144,8 @@ static struct sockaddr_in loopback(unsigned short port)
 {
     struct sockaddr_in address = {0};
     address.sin_family = AF_INET;
-    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (inet_pton(AF_INET, "127.0.0.1", &address.sin_addr) != 1)
+        fail("set loopback address");
     address.sin_port = htons(port);
     return address;
 }
