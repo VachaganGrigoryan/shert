@@ -10,6 +10,7 @@ CLI. The name means *layer* in Armenian (շերտ).
 
 [Download packages](https://github.com/VachaganGrigoryan/shert/releases) ·
 [Install on FreeBSD](docs/INSTALL.md) ·
+[Apple Silicon preview](docs/INSTALL-MACOS.md) ·
 [GitHub Wiki](https://github.com/VachaganGrigoryan/shert/wiki)
 
 ## Run a first workload

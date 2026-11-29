@@ -206,6 +206,8 @@ fn volumes(root: &Path) -> Result<PathBuf> {
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
         Err(error) => return Err(error.into()),
     }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    require_exact_entry(root, "volumes".as_ref())?;
     check_private(&directory)?;
     Ok(directory)
 }
@@ -226,6 +228,8 @@ fn ensure_volume(root: &Path, name: &str) -> Result<PathBuf> {
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
         Err(error) => return Err(error.into()),
     }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    require_exact_entry(&directory, name.as_ref())?;
     check_private(&volume)?;
     let data = volume.join("data");
     match fs::create_dir(&data) {
@@ -240,6 +244,8 @@ fn ensure_volume(root: &Path, name: &str) -> Result<PathBuf> {
         fs::symlink_metadata(&data)?.is_dir(),
         "invalid volume data path"
     );
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    require_exact_entry(&volume, "data".as_ref())?;
     Ok(data)
 }
 
@@ -346,13 +352,19 @@ fn inspect_unlocked(root: &Path, name: &str) -> Result<serde_json::Value> {
 
 fn mountpoint(root: &Path, name: &str) -> Result<PathBuf> {
     validate_name(name)?;
-    let volume = volumes(root)?.join(name);
+    let directory = volumes(root)?;
+    let volume = directory.join(name);
     check_private(&volume)?;
     let data = volume.join("data");
     ensure!(
         fs::symlink_metadata(&data)?.is_dir(),
         "invalid volume data path"
     );
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        require_exact_entry(&directory, name.as_ref())?;
+        require_exact_entry(&volume, "data".as_ref())?;
+    }
     Ok(data)
 }
 
@@ -422,6 +434,122 @@ pub(super) fn prepare_references(root: &Path, specs: &[MountSpec]) -> Result<()>
         }
     }
     Ok(())
+}
+
+#[cfg(any(all(target_os = "macos", target_arch = "aarch64"), test))]
+pub(super) fn validate_darwin_mounts(specs: &[MountSpec]) -> Result<()> {
+    validate_mounts(specs)?;
+    let mut modes = BTreeMap::new();
+    for spec in specs {
+        let name = spec
+            .volume_name()
+            .context("Darwin requires named volumes")?;
+        validate_name(name)?;
+        if let Some(previous) = modes.insert(name, spec.read_only) {
+            ensure!(
+                previous == spec.read_only,
+                "Darwin cannot mount volume {name} with mixed read-only and writable access"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(all(target_os = "macos", target_arch = "aarch64"), test))]
+pub(super) fn darwin_mounts(
+    root: &Path,
+    rootfs: &Path,
+    specs: &[MountSpec],
+) -> Result<Vec<(PathBuf, bool)>> {
+    validate_darwin_mounts(specs)?;
+    if specs.is_empty() {
+        return Ok(Vec::new());
+    }
+    ensure!(
+        root.canonicalize()? == root
+            && rootfs.canonicalize()? == rootfs
+            && fs::symlink_metadata(rootfs)?.is_dir()
+            && rootfs != root
+            && rootfs.starts_with(root),
+        "invalid Darwin volume attachment root"
+    );
+    let _lock = lock(root)?;
+    specs
+        .iter()
+        .map(|spec| {
+            let name = spec
+                .volume_name()
+                .context("Darwin requires named volumes")?;
+            let source = ensure_volume(root, name)?;
+            ensure!(
+                source.canonicalize()? == source
+                    && !source.starts_with(rootfs)
+                    && !rootfs.starts_with(&source),
+                "unexpected Darwin volume source path"
+            );
+            attach_darwin_volume(rootfs, spec.target.strip_prefix("/")?, &source)?;
+            Ok((source, spec.read_only))
+        })
+        .collect()
+}
+
+#[cfg(any(all(target_os = "macos", target_arch = "aarch64"), test))]
+fn require_exact_entry(parent: &Path, name: &std::ffi::OsStr) -> Result<()> {
+    for entry in fs::read_dir(parent)? {
+        if entry?.file_name() == name {
+            return Ok(());
+        }
+    }
+    bail!(
+        "path aliases an existing entry: {}",
+        parent.join(name).display()
+    )
+}
+
+#[cfg(any(all(target_os = "macos", target_arch = "aarch64"), test))]
+fn attach_darwin_volume(rootfs: &Path, target: &Path, source: &Path) -> Result<()> {
+    let mut parent = rootfs.to_owned();
+    let mut components = target.components().peekable();
+    while let Some(Component::Normal(name)) = components.next() {
+        let path = parent.join(name);
+        let last = components.peek().is_none();
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) => {
+                require_exact_entry(&parent, name)?;
+                if last && metadata.is_symlink() {
+                    ensure!(
+                        fs::read_link(&path)? == source,
+                        "Darwin volume target links to a different path: {}",
+                        path.display()
+                    );
+                    return Ok(());
+                }
+                ensure!(
+                    metadata.is_dir(),
+                    "Darwin volume target is not a real directory: {}",
+                    path.display()
+                );
+                if last {
+                    // Removing a directory directly also checks emptiness before
+                    // replacing it. Darwin preview volumes start with store data.
+                    fs::remove_dir(&path).with_context(|| {
+                        format!("Darwin volume target must be empty: {}", path.display())
+                    })?;
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                if !last {
+                    fs::create_dir(&path)?;
+                }
+            }
+            Err(error) => return Err(error.into()),
+        }
+        if last {
+            return Ok(std::os::unix::fs::symlink(source, path)?);
+        }
+        parent = path;
+    }
+    bail!("invalid Darwin volume target")
 }
 
 pub(super) fn apply(
@@ -679,6 +807,81 @@ mod tests {
         symlink(&outside, root.join("alias"))?;
         assert!(mount_path(&root, &root.join("alias/escape"), false).is_err());
         assert_eq!(mount_path(&root, &root.join("new/target"), true)?.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn darwin_named_volume_survives_rootfs_recreation() -> Result<()> {
+        let area = tempfile::tempdir()?;
+        let root = area.path().canonicalize()?;
+        let rootfs = root.join("rootfs");
+        let target = rootfs.join("work/state");
+        fs::create_dir_all(&target)?;
+        let specs = [MountSpec::parse_volume("data:/work/state:ro")?];
+        let sources = darwin_mounts(&root, &rootfs, &specs)?;
+        assert_eq!(sources, [(root.join("volumes/data/data"), true)]);
+        assert_eq!(fs::read_link(&target)?, sources[0].0);
+        fs::write(sources[0].0.join("counter"), "1")?;
+        assert_eq!(darwin_mounts(&root, &rootfs, &specs)?, sources);
+
+        fs::remove_dir_all(&rootfs)?;
+        fs::create_dir(&rootfs)?;
+        assert_eq!(darwin_mounts(&root, &rootfs, &specs)?, sources);
+        assert_eq!(fs::read_to_string(target.join("counter"))?, "1");
+        Ok(())
+    }
+
+    #[test]
+    fn darwin_rejects_unscoped_mounts_and_target_aliases() -> Result<()> {
+        let area = tempfile::tempdir()?;
+        let root = area.path().canonicalize()?;
+        let rootfs = root.join("rootfs");
+        let outside = root.join("outside");
+        fs::create_dir(&rootfs)?;
+        fs::create_dir(&outside)?;
+        symlink(&outside, rootfs.join("alias"))?;
+        fs::create_dir(rootfs.join("Data"))?;
+        fs::write(rootfs.join("Data/keep"), "original")?;
+        fs::create_dir(rootfs.join("Empty"))?;
+
+        for spec in [
+            MountSpec::bind(outside.clone(), "/data".into(), false)?,
+            MountSpec::tmpfs("/tmp".into())?,
+            MountSpec::parse_volume("data:/alias")?,
+            MountSpec::parse_volume("data:/alias/state")?,
+            MountSpec::parse_volume("data:/Data")?,
+        ] {
+            assert!(darwin_mounts(&root, &rootfs, &[spec]).is_err());
+        }
+        if rootfs.join("empty").is_dir() {
+            let alias = MountSpec::parse_volume("data:/empty")?;
+            assert!(darwin_mounts(&root, &rootfs, &[alias]).is_err());
+            assert!(fs::symlink_metadata(rootfs.join("Empty"))?.is_dir());
+        }
+        assert!(
+            validate_darwin_mounts(&[
+                MountSpec::parse_volume("data:/state:ro")?,
+                MountSpec::parse_volume("data:/other:rw")?,
+            ])
+            .is_err()
+        );
+        assert!(fs::read_dir(&outside)?.next().is_none());
+        assert_eq!(fs::read_to_string(rootfs.join("Data/keep"))?, "original");
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn darwin_volume_management_rejects_casefold_aliases() -> Result<()> {
+        let area = tempfile::tempdir()?;
+        let root = area.path().canonicalize()?;
+        volume_create(&root, "Data")?;
+        if root.join("volumes/data").exists() {
+            assert!(volume_create(&root, "data").is_err());
+            assert!(volume_info(&root, "data").is_err());
+            assert!(volume_rm(&root, "data").is_err());
+            assert_eq!(volume_info(&root, "Data")?.name, "Data");
+        }
         Ok(())
     }
 

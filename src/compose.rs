@@ -1,6 +1,7 @@
 use crate::{build, container, context, image, runtime};
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Subcommand, ValueEnum};
+use image::ImagePlatform;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -15,7 +16,7 @@ use std::time::{Duration, Instant};
 
 #[derive(Args)]
 pub struct Options {
-    #[arg(short = 'f', long = "file", global = true)]
+    #[arg(short = 'f', long = "file")]
     files: Vec<PathBuf>,
     #[arg(short = 'p', long = "project-name", global = true)]
     name: Option<String>,
@@ -179,18 +180,27 @@ impl Options {
         Ok(0)
     }
 
-    pub fn execute(self, root: &Path) -> Result<i32> {
+    pub(crate) fn execute_for_platform(self, root: &Path, platform: ImagePlatform) -> Result<i32> {
+        if platform == ImagePlatform::DarwinArm64 {
+            ensure!(
+                matches!(
+                    self.action,
+                    Action::Up { detach: true, .. } | Action::Logs { .. } | Action::Down { .. }
+                ),
+                "Darwin Compose supports up -d, logs, and down"
+            );
+        }
         match self.action {
             Action::Up { build, detach } => {
                 let response = self.load("json", true)?;
                 let mut project: Project =
                     serde_json::from_value(response.project.context("missing Compose project")?)?;
                 project.healthchecks = response.healthchecks;
-                project.up(root, build, detach)?;
+                project.up(root, build, detach, platform)?;
             }
             Action::Down { volumes } => {
                 let name = self.project_name()?;
-                State::down(root, &name, volumes)?;
+                State::down(root, &name, volumes, platform)?;
             }
             Action::Start | Action::Stop => {
                 let name = self
@@ -284,7 +294,9 @@ struct Service {
     environment: BTreeMap<String, Option<String>>,
     #[serde(default)]
     labels: BTreeMap<String, String>,
+    #[serde(default)]
     networks: BTreeMap<String, Option<Endpoint>>,
+    network_mode: Option<String>,
     #[serde(default)]
     volumes: Vec<Mount>,
     #[serde(default)]
@@ -419,6 +431,7 @@ impl Port {
 struct Desired {
     options: container::CreateOptions,
     network: runtime::Network,
+    darwin_publish: Option<u16>,
     build: Option<LocalBuild>,
     dependencies: Vec<String>,
     healthy_dependencies: Vec<String>,
@@ -432,9 +445,15 @@ struct Prepared {
 }
 
 impl Project {
-    fn up(mut self, root: &Path, rebuild: bool, detach: bool) -> Result<()> {
+    fn up(
+        mut self,
+        root: &Path,
+        rebuild: bool,
+        detach: bool,
+        platform: ImagePlatform,
+    ) -> Result<()> {
         validate_project(&self.name)?;
-        let desired = self.desired()?;
+        let desired = self.desired(platform)?;
         ensure!(!desired.is_empty(), "no Compose services selected");
         let order = dependency_order(&desired)?;
         let owner = self.name.as_str();
@@ -457,7 +476,7 @@ impl Project {
             state.order.iter().all(|name| desired.contains_key(name)),
             "project services were removed; run compose down first"
         );
-        self.check_resource_owners(root)?;
+        self.check_resource_owners(root, platform)?;
         let mut existing = runtime::container_views(root)?;
         for service in desired.values() {
             let name = service.options.name.as_deref();
@@ -476,7 +495,7 @@ impl Project {
             let service = &desired[name];
             if let Some(spec) = &service.build {
                 let tag = &service.options.reference;
-                let missing = match image::resolve(root, tag) {
+                let missing = match image::resolve_for_platform(root, tag, platform) {
                     Ok(_) => false,
                     Err(error) if error.is::<image::MissingImage>() => true,
                     Err(error) => return Err(error),
@@ -485,7 +504,7 @@ impl Project {
                     let explicit = spec.dockerfile.as_ref().map(|path| spec.context.join(path));
                     let file = context::compose_recipe(&spec.context, explicit.as_deref())
                         .with_context(|| format!("select build file for Compose service {name}"))?;
-                    build::build(
+                    build::build_for_platform(
                         root,
                         build::Options {
                             file: Some(&file),
@@ -504,6 +523,7 @@ impl Project {
                             no_cache: false,
                             named_contexts: Vec::new(),
                         },
+                        platform,
                     )
                     .with_context(|| format!("build Compose service {name}"))?;
                 }
@@ -518,16 +538,27 @@ impl Project {
         for (name, spec) in desired {
             let reference = &spec.options.reference;
             if !reference.starts_with("sha256:")
-                && let Err(error) = image::resolve(root, reference)
+                && let Err(error) = image::resolve_for_platform(root, reference, platform)
             {
                 if !error.is::<image::MissingImage>() {
                     return Err(error);
                 }
+                ensure!(
+                    platform != ImagePlatform::DarwinArm64,
+                    "Compose service {name}: {error}; load or build the Darwin image locally"
+                );
                 image::pull(root, reference)
                     .with_context(|| format!("pull Compose service {name}"))?;
             }
-            let (launch, image) = container::resolve(root, spec.options)
+            let (mut launch, image) = container::resolve_for_platform(root, spec.options, platform)
                 .with_context(|| format!("resolve Compose service {name}"))?;
+            if platform == ImagePlatform::DarwinArm64 {
+                ensure!(
+                    launch.health.is_none(),
+                    "service {name}: Darwin does not support health checks"
+                );
+                launch.metadata.darwin_publish = spec.darwin_publish;
+            }
             runtime::validate_launch(&launch).with_context(|| format!("service {name}"))?;
             let fingerprint = fingerprint(&(&launch, &spec.network))?;
             prepared.insert(
@@ -595,10 +626,16 @@ impl Project {
                     (view.state == runtime::Status::Running).then_some(view.generation),
                 ),
                 None => {
-                    let id =
-                        runtime::create(root, false, service.network, service.launch, |path| {
-                            image::unpack(root, &service.image, path)
-                        })?;
+                    let id = runtime::prepare_run_for_platform(
+                        root,
+                        false,
+                        service.network,
+                        service.launch,
+                        |path| image::unpack(root, &service.image, path),
+                        platform,
+                    )?
+                    .id()
+                    .to_owned();
                     (id, None)
                 }
             };
@@ -636,8 +673,12 @@ impl Project {
         Ok(())
     }
 
-    fn check_resource_owners(&self, root: &Path) -> Result<()> {
-        let networks = runtime::network_infos(root)?;
+    fn check_resource_owners(&self, root: &Path, platform: ImagePlatform) -> Result<()> {
+        let networks = if platform == ImagePlatform::DarwinArm64 {
+            Vec::new()
+        } else {
+            runtime::network_infos(root)?
+        };
         let volumes = runtime::volume_infos(root)?;
         for (key, network) in &self.networks {
             if let Some(existing) = networks.iter().find(|entry| entry.name == network.name) {
@@ -660,7 +701,12 @@ impl Project {
         Ok(())
     }
 
-    fn desired(&mut self) -> Result<BTreeMap<String, Desired>> {
+    fn desired(&mut self, platform: ImagePlatform) -> Result<BTreeMap<String, Desired>> {
+        let darwin = platform == ImagePlatform::DarwinArm64;
+        ensure!(
+            !darwin || self.networks.is_empty(),
+            "Darwin Compose does not support project networks"
+        );
         let mut resource_names = BTreeSet::new();
         for (key, network) in &self.networks {
             validate_resource(&network.name)?;
@@ -701,51 +747,74 @@ impl Project {
         let mut desired = BTreeMap::new();
         let mut aliases = BTreeSet::new();
         let mut project_ports = Vec::new();
+        let mut darwin_ports = BTreeSet::new();
         for (name, data) in &self.services {
             let service: Service =
                 serde_json::from_value(data.clone()).with_context(|| format!("service {name}"))?;
-            ensure!(
-                service.networks.len() == 1,
-                "service {name}: exactly one bridge network is supported"
-            );
-            let (network_key, endpoint) = service
-                .networks
-                .into_iter()
-                .next()
-                .context("missing network")?;
-            let network_name = &self
-                .networks
-                .get(&network_key)
-                .context("unknown service network")?
-                .name;
-            let mut names = endpoint
-                .map(|endpoint| endpoint.aliases)
-                .unwrap_or_default();
-            names.push(name.clone());
-            for alias in &mut names {
-                alias.make_ascii_lowercase();
-                validate_alias(alias).with_context(|| format!("service {name}"))?;
-            }
-            names.sort();
-            names.dedup();
-            for alias in &names {
-                ensure!(
-                    aliases.insert((network_name, alias.clone())),
-                    "network {network_name}: duplicate alias {alias}"
-                );
-            }
             let ports = service
                 .ports
                 .iter()
                 .map(Port::binding)
                 .collect::<Result<Vec<_>>>()
                 .with_context(|| format!("service {name}: ports"))?;
-            project_ports.extend(ports.iter().cloned());
-            let network = runtime::network_selection(network_name.clone(), Vec::new(), ports)?;
+            let (network, names, darwin_publish) = if darwin {
+                ensure!(
+                    service.network_mode.as_deref() == Some("none") && service.networks.is_empty(),
+                    "service {name}: Darwin Compose requires network_mode: none"
+                );
+                ensure!(
+                    ports.len() <= 1,
+                    "service {name}: Darwin Compose supports one published port per service"
+                );
+                let publish = ports
+                    .first()
+                    .map(|port| runtime::darwin_port(port))
+                    .transpose()
+                    .with_context(|| format!("service {name}: ports"))?;
+                if let Some(port) = publish {
+                    ensure!(darwin_ports.insert(port), "duplicate Darwin port {port}");
+                }
+                (runtime::Network::None, Vec::new(), publish)
+            } else {
+                ensure!(
+                    service.network_mode.is_none() && service.networks.len() == 1,
+                    "service {name}: exactly one bridge network is supported"
+                );
+                let (network_key, endpoint) = service
+                    .networks
+                    .into_iter()
+                    .next()
+                    .context("missing network")?;
+                let network_name = &self
+                    .networks
+                    .get(&network_key)
+                    .context("unknown service network")?
+                    .name;
+                let mut names = endpoint
+                    .map(|endpoint| endpoint.aliases)
+                    .unwrap_or_default();
+                names.push(name.clone());
+                for alias in &mut names {
+                    alias.make_ascii_lowercase();
+                    validate_alias(alias).with_context(|| format!("service {name}"))?;
+                }
+                names.sort();
+                names.dedup();
+                for alias in &names {
+                    ensure!(
+                        aliases.insert((network_name, alias.clone())),
+                        "network {network_name}: duplicate alias {alias}"
+                    );
+                }
+                project_ports.extend(ports.iter().cloned());
+                let network = runtime::network_selection(network_name.clone(), Vec::new(), ports)?;
+                (network, names, None)
+            };
             let mounts = service
                 .volumes
                 .into_iter()
                 .map(|item| match item.kind.as_str() {
+                    "bind" if darwin => bail!("Darwin Compose does not support host bind mounts"),
                     "bind" if item.volume.is_none() => {
                         let _bind_options = item.bind;
                         runtime::MountSpec::bind(item.source.into(), item.target, item.read_only)
@@ -783,6 +852,10 @@ impl Project {
                     "service {name} requires inactive or missing service {key}"
                 );
                 if dependency.condition == "service_healthy" {
+                    ensure!(
+                        !darwin,
+                        "service {name}: Darwin Compose does not support service_healthy dependencies"
+                    );
                     healthy_dependencies.push(key.clone());
                 }
                 dependencies.push(key);
@@ -804,6 +877,15 @@ impl Project {
                     "service {name}: build context must be a local directory"
                 );
             }
+            let healthcheck = self.healthchecks.remove(name);
+            ensure!(
+                !darwin || healthcheck.is_none(),
+                "service {name}: Darwin Compose does not support health checks"
+            );
+            ensure!(
+                !darwin || service.user.as_deref().is_none_or(str::is_empty),
+                "service {name}: Darwin Compose does not support user overrides"
+            );
             let options = container::CreateOptions {
                 name: Some(container_name),
                 reference,
@@ -816,7 +898,7 @@ impl Project {
                 labels,
                 owner: Some(self.name.clone()),
                 aliases: names,
-                healthcheck: self.healthchecks.remove(name),
+                healthcheck,
                 ..Default::default()
             };
             desired.insert(
@@ -824,14 +906,17 @@ impl Project {
                 Desired {
                     options,
                     network,
+                    darwin_publish,
                     build: service.build,
                     dependencies,
                     healthy_dependencies,
                 },
             );
         }
-        runtime::network_selection("compose-preflight".into(), Vec::new(), project_ports)
-            .context("project port bindings")?;
+        if !darwin {
+            runtime::network_selection("compose-preflight".into(), Vec::new(), project_ports)
+                .context("project port bindings")?;
+        }
         Ok(desired)
     }
 }
@@ -1035,7 +1120,9 @@ impl ProjectLock {
             let meta = fs::symlink_metadata(path)
                 .with_context(|| format!("open Compose project {name} at {}", path.display()))?;
             ensure!(
-                meta.is_dir() && meta.uid() == 0 && meta.mode() & 0o077 == 0,
+                meta.is_dir()
+                    && meta.uid() == rustix::process::geteuid().as_raw()
+                    && meta.mode() & 0o077 == 0,
                 "unsafe project directory {}",
                 path.display()
             );
@@ -1209,7 +1296,7 @@ impl State {
         Ok(())
     }
 
-    fn down(root: &Path, name: &str, volumes: bool) -> Result<()> {
+    fn down(root: &Path, name: &str, volumes: bool, platform: ImagePlatform) -> Result<()> {
         let lock = ProjectLock::new(root, name)?;
         let state = lock.load()?;
         let mut containers = Self::containers(root, name)?;
@@ -1219,9 +1306,11 @@ impl State {
             runtime::stop_graceful(root, &id, GRACE)?;
             runtime::remove_owned(root, &id, name)?;
         }
-        for network in runtime::network_infos(root)? {
-            if network.metadata.owner.as_deref() == Some(name) {
-                runtime::network_rm_owned(root, &network.name, name)?;
+        if platform != ImagePlatform::DarwinArm64 {
+            for network in runtime::network_infos(root)? {
+                if network.metadata.owner.as_deref() == Some(name) {
+                    runtime::network_rm_owned(root, &network.name, name)?;
+                }
             }
         }
         if volumes {
@@ -1454,11 +1543,10 @@ mod tests {
         for subcommand in ["start", "stop"] {
             let parse = |args: &[&str]| {
                 ComposeCli::try_parse_from([&["compose", subcommand], args].concat())
-                    .expect("Compose command parses")
-                    .options
+                    .map(|cli| cli.options)
             };
             assert_eq!(
-                parse(&["-p", "demo"]).saved_project().unwrap(),
+                parse(&["-p", "demo"]).unwrap().saved_project().unwrap(),
                 Some("demo")
             );
             for args in [
@@ -1468,8 +1556,23 @@ mod tests {
                 &["-p", "demo", "--env-file", "test.env"],
                 &["-p", "demo", "--profile", "debug"],
             ] {
-                assert!(parse(args).saved_project().is_err());
+                assert!(
+                    parse(args)
+                        .ok()
+                        .is_none_or(|options| options.saved_project().is_err())
+                );
             }
+            let explicit = ComposeCli::try_parse_from([
+                "compose",
+                "-f",
+                "compose.yaml",
+                subcommand,
+                "-p",
+                "demo",
+            ])
+            .unwrap()
+            .options;
+            assert!(explicit.saved_project().is_err());
         }
     }
 
@@ -1508,10 +1611,115 @@ mod tests {
     }
 
     #[test]
+    fn compose_logs_disambiguates_project_file_and_follow() -> Result<()> {
+        let options =
+            ComposeCli::try_parse_from(["compose", "-f", "compose.yaml", "logs", "-f", "web"])?
+                .options;
+        assert_eq!(options.files, [PathBuf::from("compose.yaml")]);
+        assert!(
+            matches!(options.action, Action::Logs { follow: true, services } if services == ["web"])
+        );
+        Ok(())
+    }
+
+    #[test]
     fn opening_a_missing_saved_project_does_not_create_it() -> Result<()> {
         let root = tempfile::tempdir()?;
         assert!(ProjectLock::open(root.path(), "demo", false).is_err());
         assert!(!root.path().join("compose").exists());
+        Ok(())
+    }
+
+    fn darwin_project(service: Value) -> Result<Project> {
+        Ok(serde_json::from_value(serde_json::json!({
+            "name": "demo",
+            "services": {"web": service},
+            "volumes": {"state": {"name": "demo_state"}}
+        }))?)
+    }
+
+    #[test]
+    fn darwin_compose_preflight_accepts_loopback_and_named_volume() -> Result<()> {
+        let mut project = darwin_project(serde_json::json!({
+            "image": "hello-darwin",
+            "network_mode": "none",
+            "ports": [{
+                "target": 8080, "published": "44000", "protocol": "tcp",
+                "host_ip": "127.0.0.1", "mode": "ingress"
+            }],
+            "volumes": [{"type": "volume", "source": "state", "target": "/data"}]
+        }))?;
+        let desired = project.desired(ImagePlatform::DarwinArm64)?;
+        let web = &desired["web"];
+        assert_eq!(web.network, runtime::Network::None);
+        assert_eq!(web.darwin_publish, Some(44000));
+        assert_eq!(web.options.mounts[0].volume_name(), Some("demo_state"));
+        assert!(web.options.aliases.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn darwin_compose_preflight_rejects_unsupported_capabilities() -> Result<()> {
+        for (overrides, expected) in [
+            (
+                serde_json::json!({"network_mode": "bridge"}),
+                "network_mode: none",
+            ),
+            (
+                serde_json::json!({"networks": {"default": null}}),
+                "network_mode: none",
+            ),
+            (
+                serde_json::json!({
+                    "ports": [{
+                        "target": 8080, "published": "44000", "protocol": "tcp",
+                        "host_ip": "0.0.0.0", "mode": "ingress"
+                    }]
+                }),
+                "explicit 127.0.0.1",
+            ),
+            (
+                serde_json::json!({
+                    "volumes": [{"type": "bind", "source": "/does-not-exist", "target": "/data"}]
+                }),
+                "does not support host bind mounts",
+            ),
+            (
+                serde_json::json!({
+                    "depends_on": {"web": {"condition": "service_healthy", "required": true}}
+                }),
+                "does not support service_healthy",
+            ),
+        ] {
+            let mut service = serde_json::json!({"image": "hello-darwin", "network_mode": "none"});
+            service
+                .as_object_mut()
+                .unwrap()
+                .extend(overrides.as_object().unwrap().clone());
+            let error = darwin_project(service)?
+                .desired(ImagePlatform::DarwinArm64)
+                .err()
+                .with_context(|| format!("expected rejection of {overrides}"))?;
+            assert!(format!("{error:#}").contains(expected), "{error:#}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn darwin_compose_down_retains_named_volumes_by_default() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let volume = runtime::volume_create_with(
+            root.path(),
+            "demo_state",
+            metadata("demo", "volume", "state", &BTreeMap::new()),
+        )?;
+        let payload = volume.mountpoint.join("marker");
+        fs::write(&payload, b"keep")?;
+
+        State::down(root.path(), "demo", false, ImagePlatform::DarwinArm64)?;
+        assert_eq!(fs::read(payload)?, b"keep");
+        State::down(root.path(), "demo", true, ImagePlatform::DarwinArm64)?;
+        assert!(runtime::volume_infos(root.path())?.is_empty());
         Ok(())
     }
 }

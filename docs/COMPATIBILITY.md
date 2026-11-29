@@ -10,6 +10,17 @@ multi-stage targets, local named contexts, stage caching, and bind, tmpfs, and
 locked cache mounts. Rows marked **M3 core** describe implemented interfaces within that scope.
 [M3 validation](M3-VALIDATION.md#verification-record)
 
+## Apple Silicon macOS developer preview
+
+The initial platform is `darwin/arm64` on macOS 27.2.1. The preview covers
+local OCI archives, native scratch builds with exec-form `RUN`, standard
+streams and exit statuses, and container lifecycle with rootless
+fork/exec supervision. The Compose subset uses named volumes,
+`network_mode: none`, and one loopback TCP relay per service. Workloads use
+the supplied Unix listener descriptor for published traffic. The baseline
+FreeBSD rows below have their own validation. [Install](INSTALL-MACOS.md) ·
+[Native and FreeBSD gates](M5-VALIDATION.md)
+
 ## FreeBSD installation and host integration
 
 M4.1 passed the package, host integration, and regression gates on FreeBSD 15.1 `amd64` and `arm64`. Packaged builds use the adjacent `shert-frontend` and support discovery of the legacy `shert-dockerfile` helper. [M4.1 verification record](M4.1-VALIDATION.md#verification-record) · [M4.1 roadmap](ROADMAP.md#m41-freebsd-installation-and-host-integration)

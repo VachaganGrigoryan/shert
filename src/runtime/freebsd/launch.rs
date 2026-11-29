@@ -1,4 +1,4 @@
-use super::*;
+use crate::runtime::*;
 use std::process::{Command, Stdio};
 
 #[derive(Serialize, Deserialize)]
@@ -12,8 +12,8 @@ struct Payload {
 }
 
 #[derive(Debug, Deserialize, Serialize)]
-pub(super) struct Failure {
-    pub(super) status: i32,
+pub(in crate::runtime) struct Failure {
+    pub(in crate::runtime) status: i32,
     detail: String,
 }
 
@@ -33,7 +33,7 @@ fn exec_status(error: &io::Error) -> i32 {
     }
 }
 
-pub(super) fn spawn(
+pub(in crate::runtime) fn spawn(
     jid: i32,
     command: &[String],
     env: &[String],
@@ -57,7 +57,7 @@ pub(super) fn spawn(
 }
 
 #[cfg(target_os = "freebsd")]
-pub(super) fn probe(
+pub(in crate::runtime) fn probe(
     jid: i32,
     command: Vec<String>,
     env: Vec<String>,

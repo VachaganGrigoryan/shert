@@ -14,6 +14,10 @@ use std::{
 
 const CONTROL: &str = "control.sock";
 
+fn control_path(directory: &Path, darwin: bool) -> PathBuf {
+    directory.join(if darwin { "ctl" } else { CONTROL })
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Launch {
     pub name: Option<String>,
@@ -39,6 +43,8 @@ pub struct LaunchMetadata {
     pub entrypoint: Vec<String>,
     pub cmd: Vec<String>,
     pub aliases: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub darwin_publish: Option<u16>,
 }
 
 pub(super) struct PayloadSpec<'a> {
@@ -101,9 +107,37 @@ pub fn prepare_run(
     launch: Launch,
     unpack: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<PreparedContainer> {
+    prepare_run_for_platform(
+        root,
+        auto_remove,
+        network,
+        launch,
+        unpack,
+        ImagePlatform::freebsd_host()?,
+    )
+}
+
+pub(crate) fn prepare_run_for_platform(
+    root: &Path,
+    auto_remove: bool,
+    network: Network,
+    launch: Launch,
+    unpack: impl FnOnce(&Path) -> Result<()>,
+    platform: ImagePlatform,
+) -> Result<PreparedContainer> {
     validate_launch(&launch)?;
+    if platform == ImagePlatform::DarwinArm64 {
+        ensure!(network == Network::None, "Darwin requires --network none");
+        ensure!(
+            launch.health.is_none(),
+            "Darwin does not support health checks"
+        );
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        darwin::validate(&launch.payload())?;
+    }
     let _network_lock = managed::reserve_network(root, &network)?;
-    let instance = Instance::new(root, auto_remove, Kind::Container, network)?;
+    let instance =
+        Instance::new_for_platform(root, auto_remove, Kind::Container, network, platform)?;
     let id = instance.id.clone();
     let created = (|| -> Result<()> {
         unpack(&instance.rootfs)?;
@@ -382,6 +416,7 @@ fn open_instance(root: &Path, id: &str, inherited: Option<File>) -> Result<(Inst
             rootfs,
             directory,
             network: state.requested_network,
+            darwin: state.darwin,
             _owner: owner,
         },
         launch,
@@ -593,7 +628,12 @@ enum Request {
 }
 
 fn request(directory: &Path, request: Request, timeout: Option<Duration>) -> Result<String> {
-    let stream = UnixStream::connect(directory.join(CONTROL))
+    let darwin = directory
+        .file_name()
+        .and_then(|id| id.to_str())
+        .and_then(|id| Record::read(directory, id).ok())
+        .is_some_and(|state| state.darwin);
+    let stream = UnixStream::connect(control_path(directory, darwin))
         .context("connect to live container supervisor")?;
     request_on_stream(stream, request, timeout)
 }
@@ -674,7 +714,7 @@ fn signal_generation(directory: &Path, id: &str, generation: u64, signal: i32) -
         }
         // Connect while a new generation cannot replace the supervisor
         // socket, then let the old supervisor finish cleanup while we wait.
-        UnixStream::connect(directory.join(CONTROL))
+        UnixStream::connect(control_path(directory, state.darwin))
             .context("connect to live container supervisor")?
     };
     request_on_stream(
@@ -773,6 +813,10 @@ pub(super) fn execute_instance(
     detached: bool,
 ) -> Result<i32> {
     validate_payload(&spec)?;
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if instance.darwin {
+        return execute_darwin(instance, &spec, forward, detached);
+    }
     let signals = host::Signals::install()?;
     let (
         mut child,
@@ -828,7 +872,7 @@ pub(super) fn execute_instance(
         let relay = managed::start_relay(&state, &action)?;
         let jid = host::jail_id(&state.jail_name(), &instance.rootfs, &state.token)?;
         let control = if state.launch.is_some() {
-            Some(Controller::new(&instance.directory)?)
+            Some(Controller::new(&instance.directory, false)?)
         } else {
             None
         };
@@ -924,7 +968,19 @@ pub(super) fn execute_instance(
             return health::stop_monitor(&mut monitor, instance, generation);
         }
         if let Some(control) = &control {
-            control.service(child, &mut input, terminal.as_mut(), &mut waiters)?;
+            control.service(
+                |signal| {
+                    // SAFETY: The supervisor still owns this unreaped child.
+                    if unsafe { libc::kill(child.id() as i32, signal) } == 0 {
+                        Ok(())
+                    } else {
+                        Err(io::Error::last_os_error().into())
+                    }
+                },
+                &mut input,
+                terminal.as_mut(),
+                &mut waiters,
+            )?;
         }
         if let Some(monitor) = &mut monitor {
             monitor.tick(instance, generation)?;
@@ -975,6 +1031,169 @@ pub(super) fn execute_instance(
     exited
 }
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn execute_darwin(
+    instance: &Instance,
+    spec: &PayloadSpec<'_>,
+    forward: bool,
+    detached: bool,
+) -> Result<i32> {
+    darwin::validate(spec)?;
+    let signals = host::Signals::install()?;
+    let (mut guard, control, stdout_file, stderr_file, recorder, generation) = {
+        let action = action_lock(&instance.directory)?;
+        let mut state = Record::read(&instance.directory, &instance.id)?;
+        ensure!(
+            matches!(
+                state.status,
+                Status::Created | Status::Exited | Status::Failed | Status::Interrupted
+            ),
+            "instance is unavailable for Darwin execution"
+        );
+        darwin::ensure_drained(&instance.directory)?;
+        darwin::clear_stop(&instance.directory)?;
+        state.status = Status::Starting;
+        state.exit_code = None;
+        state.finished = None;
+        state.generation = state
+            .generation
+            .checked_add(1)
+            .context("container generation exhausted")?;
+        state.save(&instance.directory)?;
+        let stdout_file = append_log(&instance.directory, STDOUT_LOG)?;
+        let stderr_file = append_log(&instance.directory, STDERR_LOG)?;
+        let control = state
+            .launch
+            .as_ref()
+            .map(|_| Controller::new(&instance.directory, true))
+            .transpose()?;
+        let recorder = state
+            .launch
+            .as_ref()
+            .map(|_| streams::open_recorder(&instance.directory))
+            .transpose()?;
+        let stdin = if state.kind == Kind::Build || !spec.interactive {
+            Stdio::null()
+        } else if detached {
+            Stdio::piped()
+        } else {
+            Stdio::inherit()
+        };
+        let guard = darwin::spawn(
+            &instance.directory,
+            &instance.rootfs,
+            spec,
+            [stdin, Stdio::piped(), Stdio::piped()],
+            state.kind,
+            state
+                .launch
+                .as_ref()
+                .and_then(|launch| launch.metadata.darwin_publish),
+        )?;
+        state.status = Status::Running;
+        state.started = Some(streams::now());
+        state.save(&instance.directory)?;
+        if let Some(root) = instance.store()
+            && state.kind == Kind::Container
+        {
+            streams::record_event(root, &state, "start");
+        }
+        drop(action);
+        (
+            guard,
+            control,
+            stdout_file,
+            stderr_file,
+            recorder,
+            state.generation,
+        )
+    };
+    let mut input = guard.child.stdin.take().map(Input::start);
+    let stdout = guard
+        .child
+        .stdout
+        .take()
+        .context("missing Darwin stdout pipe")?;
+    let stderr = guard
+        .child
+        .stderr
+        .take()
+        .context("missing Darwin stderr pipe")?;
+    let stdout_recorder = recorder.clone();
+    let stdout = thread::spawn(move || {
+        output(
+            stdout,
+            stdout_file,
+            forward,
+            false,
+            stdout_recorder,
+            generation,
+        )
+    });
+    let stderr =
+        thread::spawn(move || output(stderr, stderr_file, forward, true, recorder, generation));
+    let mut waiters = Vec::new();
+    let exited = (|| -> Result<i32> {
+        if detached {
+            let mut stdout = io::stdout().lock();
+            writeln!(stdout, "ready")?;
+            stdout.flush()?;
+        }
+        loop {
+            if let Some(status) = guard.child.try_wait()? {
+                return Ok(status
+                    .code()
+                    .or_else(|| status.signal().map(|n| 128 + n))
+                    .unwrap_or(125));
+            }
+            if signals.pending() {
+                darwin::request_stop(&instance.directory)?;
+            }
+            if let Some(control) = &control {
+                control.service(
+                    |_| darwin::request_stop(&instance.directory),
+                    &mut input,
+                    None,
+                    &mut waiters,
+                )?;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    })();
+    drop(input);
+    {
+        let _action = action_lock(&instance.directory)?;
+        let mut state = Record::read(&instance.directory, &instance.id)?;
+        state.status = Status::Stopping;
+        state.save(&instance.directory)?;
+        darwin::request_stop(&instance.directory)?;
+    }
+    if exited.is_err() {
+        let _ = guard.stop();
+        let _ = guard.child.wait();
+    }
+    darwin::wait_drained(&instance.directory)?;
+    instance.with_resources(|state, _| {
+        if state.kind == Kind::Build && exited.is_ok() {
+            state.status = Status::Created;
+            state.save(&instance.directory)?;
+        }
+        Ok(())
+    })?;
+    stdout
+        .join()
+        .map_err(|_| anyhow::anyhow!("stdout relay panicked"))??;
+    stderr
+        .join()
+        .map_err(|_| anyhow::anyhow!("stderr relay panicked"))??;
+    if let Ok(status) = &exited {
+        for mut waiter in waiters {
+            let _ = writeln!(waiter, "ok {status}");
+        }
+    }
+    exited
+}
+
 fn output(
     pipe: impl Read,
     file: File,
@@ -1004,8 +1223,8 @@ struct Controller {
 }
 
 impl Controller {
-    fn new(directory: &Path) -> Result<Self> {
-        let path = directory.join(CONTROL);
+    fn new(directory: &Path, darwin: bool) -> Result<Self> {
+        let path = control_path(directory, darwin);
         match fs::remove_file(&path) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -1018,7 +1237,7 @@ impl Controller {
 
     fn service(
         &self,
-        child: &mut Child,
+        mut signal_child: impl FnMut(i32) -> Result<()>,
         input: &mut Option<Input>,
         terminal: Option<&mut File>,
         waiters: &mut Vec<UnixStream>,
@@ -1040,16 +1259,7 @@ impl Controller {
                     continue;
                 }
                 Ok(Request::Wait) => Err(anyhow::anyhow!("too many active waiters")),
-                Ok(Request::Signal(signal)) if (1..=31).contains(&signal) => {
-                    // SAFETY: only the supervisor thread signals its child.
-                    // It has not reaped the child between try_wait and kill.
-                    let result = unsafe { libc::kill(child.id() as i32, signal) };
-                    if result == 0 {
-                        Ok(())
-                    } else {
-                        Err(io::Error::last_os_error().into())
-                    }
-                }
+                Ok(Request::Signal(signal)) if (1..=31).contains(&signal) => signal_child(signal),
                 Ok(Request::Input(bytes)) => input
                     .as_ref()
                     .context("container stdin is closed")
@@ -1416,6 +1626,38 @@ pub fn exec(
             "container {id} is not running"
         );
         let launch = require_launch(&state)?;
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if state.darwin {
+            let spec = PayloadSpec {
+                command,
+                env: &launch.env,
+                workdir: &launch.workdir,
+                user: &launch.user,
+                mounts: &launch.mounts,
+                interactive,
+                tty,
+            };
+            validate_payload(&spec)?;
+            let stdin = if interactive {
+                Stdio::inherit()
+            } else {
+                Stdio::null()
+            };
+            let mut guard = darwin::spawn(
+                &directory,
+                &directory.join("rootfs"),
+                &spec,
+                [stdin, Stdio::inherit(), Stdio::inherit()],
+                Kind::Container,
+                None,
+            )?;
+            drop(_action);
+            let status = guard.child.wait()?;
+            return Ok(status
+                .code()
+                .or_else(|| status.signal().map(|n| 128 + n))
+                .unwrap_or(125));
+        }
         let jid = host::jail_id(&state.jail_name(), &directory.join("rootfs"), &state.token)?;
         let stdio = if tty {
             let (master, slave) = terminal_pair()?;

@@ -133,7 +133,7 @@ fn frontend(request: Request<'_>) -> Result<Response> {
 }
 
 pub(crate) fn check_frontend(helper: &Path) -> Result<()> {
-    let platform = format!("freebsd/{}", image::architecture()?);
+    let platform = image::ImagePlatform::freebsd_host()?.to_string();
     let parsed = call_frontend(
         helper,
         Request {
@@ -197,11 +197,15 @@ fn shell_args(mut args: Vec<String>, shell: bool, configured: &[String]) -> Vec<
 }
 
 /// The local base image, pulled when absent.
-fn base_image(root: &Path, reference: &str) -> Result<image::Image> {
-    match image::resolve(root, reference) {
+fn base_image(
+    root: &Path,
+    reference: &str,
+    platform: image::ImagePlatform,
+) -> Result<image::Image> {
+    match image::resolve_for_platform(root, reference, platform) {
         Err(error) if error.downcast_ref::<image::MissingImage>().is_some() => {
             image::pull(root, reference).with_context(|| format!("pull base image {reference}"))?;
-            image::resolve(root, reference)
+            image::resolve_for_platform(root, reference, platform)
         }
         other => other,
     }
@@ -230,7 +234,7 @@ struct Product {
 
 struct Build<'a> {
     root: &'a Path,
-    platform: String,
+    platform: image::ImagePlatform,
     recipe: String,
     recipe_path: PathBuf,
     project: PathBuf,
@@ -241,13 +245,23 @@ struct Build<'a> {
     stages_built: BTreeMap<usize, Product>,
 }
 
-pub fn build(root: &Path, options: Options<'_>) -> Result<String> {
+pub(crate) fn build_for_platform(
+    root: &Path,
+    options: Options<'_>,
+    platform: image::ImagePlatform,
+) -> Result<String> {
     let output: oci_client::Reference = options.tag.parse().context("invalid build output tag")?;
     ensure!(output.digest().is_none(), "build output must be tagged");
-    let platform = format!("freebsd/{}", image::architecture()?);
+    if platform == image::ImagePlatform::DarwinArm64 {
+        ensure!(
+            options.network == runtime::Network::None,
+            "Darwin requires --network none"
+        );
+    }
+    let platform_name = platform.to_string();
     if let Some(requested) = options.platform {
         ensure!(
-            requested == platform,
+            requested == platform_name,
             "unsupported build platform {requested:?}; expected native {platform}"
         );
     }
@@ -264,7 +278,7 @@ pub fn build(root: &Path, options: Options<'_>) -> Result<String> {
         operation: "parse",
         recipe: &recipe,
         build_args: Some(&options.arguments),
-        platform: &platform,
+        platform: &platform_name,
         ..Request::default()
     })
     .with_context(|| recipe_path.display().to_string())?;
@@ -426,17 +440,18 @@ impl Build<'_> {
             env: &config.env,
             workdir: &config.workdir,
             build_args: Some(&self.options.arguments),
-            platform: &self.platform,
+            platform: &self.platform.to_string(),
             stage: index,
             inherited_args: inherited.map(|product| &product.arguments),
             ..Request::default()
         })?;
 
-        let instance = runtime::Instance::new(
+        let instance = runtime::Instance::new_for_platform(
             self.root,
             true,
             runtime::Kind::Build,
             self.options.network.clone(),
+            self.platform,
         )?;
         let result = self.execute_stage(
             &instance,
@@ -458,14 +473,17 @@ impl Build<'_> {
 
     fn resolve_base(&self, name: &str, annotations: &mut Variables) -> Result<image::Image> {
         if name.eq_ignore_ascii_case("scratch") {
-            return Ok(image::scratch());
+            return Ok(image::scratch(self.platform));
+        }
+        if self.platform == image::ImagePlatform::DarwinArm64 {
+            return image::resolve_for_platform(self.root, name, self.platform);
         }
         if let Some(mapped) = mapping::resolve(&self.project, name)? {
             eprintln!(
                 "mapped {} -> {} ({})",
                 mapped.requested, mapped.target, mapped.platform
             );
-            let base = base_image(self.root, &mapped.target)?;
+            let base = base_image(self.root, &mapped.target, self.platform)?;
             for (key, value) in [
                 ("requested", mapped.requested),
                 ("resolved", mapped.target),
@@ -476,7 +494,7 @@ impl Build<'_> {
             }
             return Ok(base);
         }
-        match base_image(self.root, name) {
+        match base_image(self.root, name, self.platform) {
             Err(error) if error.downcast_ref::<image::NotFreeBsd>().is_some() => {
                 let mapped = mapping::mapped_references(&self.project)?;
                 let mapped = if mapped.is_empty() {
@@ -534,7 +552,7 @@ impl Build<'_> {
         )?;
         if let Some(path) = &cache
             && !self.options.no_cache
-            && let Some(cached) = read_cache(self.root, path)?
+            && let Some(cached) = read_cache(self.root, path, self.platform)?
         {
             eprintln!(
                 "cached stage sha256:{}",
@@ -595,7 +613,11 @@ impl Build<'_> {
             }
             &product.image
         } else {
-            image = base_image(self.root, name)?;
+            image = if self.platform == image::ImagePlatform::DarwinArm64 {
+                image::resolve_for_platform(self.root, name, self.platform)?
+            } else {
+                base_image(self.root, name, self.platform)?
+            };
             &image
         };
         image::unpack(self.root, input_image, &dest)?;
@@ -681,7 +703,7 @@ impl Build<'_> {
             .collect();
         let key = image::sha256(&serde_json::to_vec(&(
             PROTOCOL,
-            &self.platform,
+            self.platform.to_string(),
             parent,
             instructions,
             sources,
@@ -717,6 +739,10 @@ impl Build<'_> {
                 context::workdir(&instance.rootfs, &config.workdir)?;
             }
             "COPY" => {
+                ensure!(
+                    self.platform != image::ImagePlatform::DarwinArm64 || step.owner.is_none(),
+                    "Darwin COPY does not support --chown"
+                );
                 let source = inputs
                     .get(step.from.as_str())
                     .context("missing COPY input")?;
@@ -749,6 +775,11 @@ impl Build<'_> {
                 )?;
             }
             "RUN" => {
+                ensure!(
+                    self.platform != image::ImagePlatform::DarwinArm64
+                        || (!step.shell && step.mounts.is_empty()),
+                    "Darwin requires exec-form RUN without mounts"
+                );
                 let args = shell_args(step.args.clone(), step.shell, &config.shell);
                 let env =
                     step.run_args
@@ -937,9 +968,13 @@ fn assignment(value: &str) -> Result<(&str, &str)> {
     Ok((key, value))
 }
 
-fn read_cache(root: &Path, path: &Path) -> Result<Option<image::Image>> {
+fn read_cache(
+    root: &Path,
+    path: &Path,
+    platform: image::ImagePlatform,
+) -> Result<Option<image::Image>> {
     match fs::read_to_string(path) {
-        Ok(digest) => image::resolve_digest(root, digest.trim()).map(Some),
+        Ok(digest) => image::resolve_digest_for_platform(root, digest.trim(), platform).map(Some),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.into()),
     }

@@ -97,13 +97,32 @@ fn health_spec(
 }
 
 pub fn resolve(root: &Path, options: CreateOptions) -> Result<(runtime::Launch, image::Image)> {
+    resolve_for_platform(root, options, image::ImagePlatform::freebsd_host()?)
+}
+
+pub(crate) fn resolve_for_platform(
+    root: &Path,
+    options: CreateOptions,
+    platform: image::ImagePlatform,
+) -> Result<(runtime::Launch, image::Image)> {
     let image = if options.reference.starts_with("sha256:") {
-        image::resolve_digest(root, &options.reference)?
+        image::resolve_digest_for_platform(root, &options.reference, platform)?
     } else {
-        image::resolve(root, &options.reference)?
+        image::resolve_for_platform(root, &options.reference, platform)?
     };
     let config = &image.config;
     let health = health_spec(config, options.healthcheck)?;
+    if platform == image::ImagePlatform::DarwinArm64 {
+        ensure!(!options.tty, "the macOS preview does not support a TTY");
+        ensure!(
+            health.is_none(),
+            "the macOS preview does not support health checks"
+        );
+        ensure!(
+            config.user.is_empty() && options.user.as_deref().is_none_or(str::is_empty),
+            "the macOS preview runs as the invoking user and does not support USER or --user"
+        );
+    }
     let has_entrypoint = options.entrypoint.is_some();
     let entrypoint = options
         .entrypoint
@@ -140,6 +159,7 @@ pub fn resolve(root: &Path, options: CreateOptions) -> Result<(runtime::Launch, 
         entrypoint,
         cmd,
         aliases: options.aliases,
+        darwin_publish: None,
     };
     Ok((
         runtime::Launch {

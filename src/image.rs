@@ -11,7 +11,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
 
-pub use archive::{load, save};
+pub(crate) use archive::{load_for_platform, save_for_platform};
 pub use remote::{login, logout, manifest_create, manifest_inspect, manifest_push, pull, push};
 
 const MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
@@ -182,9 +182,54 @@ struct ConfigFile {
     history: Vec<serde_json::Value>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ImagePlatform {
+    FreeBsdAmd64,
+    FreeBsdArm64,
+    DarwinArm64,
+}
+
+impl ImagePlatform {
+    fn from_oci(os: &str, architecture: &str) -> Option<Self> {
+        match (os, architecture) {
+            ("freebsd", "amd64") => Some(Self::FreeBsdAmd64),
+            ("freebsd", "arm64") => Some(Self::FreeBsdArm64),
+            ("darwin", "arm64") => Some(Self::DarwinArm64),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn freebsd_host() -> Result<Self> {
+        Self::from_oci("freebsd", architecture()?).context("unsupported FreeBSD architecture")
+    }
+
+    fn parts(self) -> (&'static str, &'static str) {
+        match self {
+            Self::FreeBsdAmd64 => ("freebsd", "amd64"),
+            Self::FreeBsdArm64 => ("freebsd", "arm64"),
+            Self::DarwinArm64 => ("darwin", "arm64"),
+        }
+    }
+
+    fn default_release(self) -> &'static str {
+        match self {
+            Self::FreeBsdAmd64 | Self::FreeBsdArm64 => RELEASE,
+            Self::DarwinArm64 => "",
+        }
+    }
+}
+
+impl std::fmt::Display for ImagePlatform {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (os, architecture) = self.parts();
+        write!(formatter, "{os}/{architecture}")
+    }
+}
+
 pub struct Image {
     pub digest: String,
     pub config: Config,
+    platform: ImagePlatform,
     descriptor: Descriptor,
     manifest: Manifest,
     rootfs: RootFs,
@@ -198,14 +243,7 @@ impl Image {
     }
 
     pub fn platform(&self) -> (&str, &str) {
-        (
-            "freebsd",
-            if cfg!(target_arch = "aarch64") {
-                "arm64"
-            } else {
-                "amd64"
-            },
-        )
+        self.platform.parts()
     }
 
     pub fn diff_ids(&self) -> &[String] {
@@ -229,31 +267,43 @@ pub(crate) fn architecture() -> Result<&'static str> {
     }
 }
 
-fn validate_config(config: &ConfigFile, manifest: &Manifest, official: bool) -> Result<()> {
-    validate_platform(config, manifest, architecture()?, official)
-}
-
-fn validate_platform(
+fn validate_config(
     config: &ConfigFile,
     manifest: &Manifest,
-    architecture: &str,
+    expected: ImagePlatform,
     official: bool,
-) -> Result<()> {
-    ensure!(
-        config.os == "freebsd" && config.architecture == architecture,
-        "expected freebsd/{architecture}, got {}/{}",
-        config.os,
-        config.architecture
-    );
-    let patch_release = config.release.strip_prefix("15.1-RELEASE-p");
-    ensure!(
-        config.release == RELEASE
-            || patch_release
-                .is_some_and(|p| !p.is_empty() && p.bytes().all(|c| c.is_ascii_digit()))
-            || (official && config.release.is_empty()),
-        "expected FreeBSD 15.1 image userland, got OCI os.version {:?}",
-        config.release
-    );
+) -> Result<ImagePlatform> {
+    let platform = ImagePlatform::from_oci(&config.os, &config.architecture)
+        .filter(|platform| *platform == expected)
+        .with_context(|| {
+            format!(
+                "expected {expected}, got {}/{}",
+                config.os, config.architecture
+            )
+        })?;
+    match platform {
+        ImagePlatform::FreeBsdAmd64 | ImagePlatform::FreeBsdArm64 => {
+            let patch_release = config.release.strip_prefix("15.1-RELEASE-p");
+            ensure!(
+                config.release == RELEASE
+                    || patch_release
+                        .is_some_and(|p| !p.is_empty() && p.bytes().all(|c| c.is_ascii_digit()))
+                    || (official && config.release.is_empty()),
+                "expected FreeBSD 15.1 image userland, got OCI os.version {:?}",
+                config.release
+            );
+        }
+        ImagePlatform::DarwinArm64 => {
+            ensure!(
+                config.release.is_empty(),
+                "version-constrained Darwin images are unsupported"
+            );
+            ensure!(
+                config.config.user.is_empty(),
+                "Darwin images must run as the invoking user; OCI USER is unsupported"
+            );
+        }
+    }
     ensure!(
         config.rootfs.kind == "layers" && config.rootfs.diff_ids.len() == manifest.layers.len(),
         "the OCI config rootfs must identify each manifest layer"
@@ -267,7 +317,7 @@ fn validate_platform(
             "ONBUILD image triggers require a later milestone"
         );
     }
-    Ok(())
+    Ok(platform)
 }
 
 fn digest_hex(digest: &str) -> Result<&str> {
@@ -433,9 +483,18 @@ pub fn list(root: &Path) -> Result<Vec<(String, String)>> {
 }
 
 pub fn tag(root: &Path, source: &str, target: &str) -> Result<()> {
+    tag_for_platform(root, source, target, ImagePlatform::freebsd_host()?)
+}
+
+pub(crate) fn tag_for_platform(
+    root: &Path,
+    source: &str,
+    target: &str,
+    platform: ImagePlatform,
+) -> Result<()> {
     let target: oci_client::Reference = target.parse()?;
     ensure!(target.digest().is_none(), "tag destination must be a tag");
-    let image = resolve(root, source)?;
+    let image = resolve_for_platform(root, source, platform)?;
     publish_ref(root, &target, &image.descriptor)
 }
 
@@ -511,7 +570,23 @@ impl std::fmt::Display for NotFreeBsd {
 
 impl std::error::Error for NotFreeBsd {}
 
+pub fn load(root: &Path, input: impl Read) -> Result<String> {
+    load_for_platform(root, input, ImagePlatform::freebsd_host()?)
+}
+
+pub fn save(root: &Path, reference: &str, output: impl Write) -> Result<()> {
+    save_for_platform(root, reference, output, ImagePlatform::freebsd_host()?)
+}
+
 pub fn resolve(root: &Path, reference: &str) -> Result<Image> {
+    resolve_for_platform(root, reference, ImagePlatform::freebsd_host()?)
+}
+
+pub(crate) fn resolve_for_platform(
+    root: &Path,
+    reference: &str,
+    platform: ImagePlatform,
+) -> Result<Image> {
     let reference: oci_client::Reference = reference.parse()?;
     let record = read_ref_record(root, &reference)?;
     read_image(
@@ -519,12 +594,21 @@ pub fn resolve(root: &Path, reference: &str) -> Result<Image> {
         &record.digest,
         &record.manifest_type,
         &reference.whole(),
+        platform,
         remote::is_official_base(&reference) || remote::is_official_manifest(&record.digest),
     )
 }
 
 pub fn resolve_digest(root: &Path, digest: &str) -> Result<Image> {
-    read_image(root, digest, MANIFEST, "", false)
+    resolve_digest_for_platform(root, digest, ImagePlatform::freebsd_host()?)
+}
+
+pub(crate) fn resolve_digest_for_platform(
+    root: &Path,
+    digest: &str,
+    platform: ImagePlatform,
+) -> Result<Image> {
+    read_image(root, digest, MANIFEST, "", platform, false)
 }
 
 fn read_image(
@@ -532,6 +616,7 @@ fn read_image(
     digest: &str,
     media_type: &str,
     reference: &str,
+    expected: ImagePlatform,
     official: bool,
 ) -> Result<Image> {
     let path = blob_path(root, digest)?;
@@ -548,10 +633,11 @@ fn read_image(
     let manifest: Manifest = serde_json::from_slice(&bytes)?;
     manifest.validate()?;
     let config: ConfigFile = serde_json::from_slice(&read_small_blob(root, &manifest.config)?)?;
-    validate_config(&config, &manifest, official)?;
+    let platform = validate_config(&config, &manifest, expected, official)?;
     Ok(Image {
         digest: digest.into(),
         config: config.config,
+        platform,
         descriptor: Descriptor {
             media_type: manifest.media_type.as_deref().unwrap_or(media_type).into(),
             digest: digest.into(),
@@ -564,7 +650,7 @@ fn read_image(
     })
 }
 
-pub fn scratch() -> Image {
+pub(crate) fn scratch(platform: ImagePlatform) -> Image {
     let empty = Descriptor {
         media_type: String::new(),
         digest: String::new(),
@@ -573,6 +659,7 @@ pub fn scratch() -> Image {
     Image {
         digest: String::new(),
         config: Config::default(),
+        platform,
         descriptor: empty.clone(),
         manifest: Manifest {
             schema_version: 2,
@@ -604,8 +691,13 @@ pub fn unpack(root: &Path, image: &Image, dest: &Path) -> Result<()> {
         let path = blob_path(root, &layer.digest)?;
         verify_file(&path, layer)?;
         verify_diff_id(&path, layer, diff_id)?;
-        layers::apply(&path, layer, dest)
-            .with_context(|| format!("applying layer {}", layer.digest))?;
+        layers::apply(
+            &path,
+            layer,
+            dest,
+            image.platform == ImagePlatform::DarwinArm64,
+        )
+        .with_context(|| format!("applying layer {}", layer.digest))?;
     }
     Ok(())
 }
@@ -647,7 +739,12 @@ pub fn prepare_stage(
         }
     }
     let mut history = base.history.clone();
-    let delta = layers::diff(before, after, &cache_dir(root)?)?;
+    let delta = layers::diff(
+        before,
+        after,
+        &cache_dir(root)?,
+        base.platform == ImagePlatform::DarwinArm64,
+    )?;
     let metadata_only = delta.is_none();
     if let Some(delta) = delta {
         rootfs.diff_ids.push(delta.diff_id);
@@ -658,16 +755,17 @@ pub fn prepare_stage(
         history
             .push(serde_json::json!({"created_by": "shert build", "empty_layer": metadata_only}));
     }
+    let (os, architecture) = base.platform.parts();
     let config_file = ConfigFile {
-        os: "freebsd".into(),
-        architecture: architecture()?.into(),
-        release: RELEASE.into(),
+        os: os.into(),
+        architecture: architecture.into(),
+        release: base.platform.default_release().into(),
         config,
         rootfs,
         history,
     };
     let config_descriptor = store_bytes(root, &serde_json::to_vec(&config_file)?, CONFIG)?;
-    // The OCI base annotations always name the actual FreeBSD parent.
+    // The OCI base annotations always name the actual parent.
     if !base.reference.is_empty() {
         annotations.insert(
             "org.opencontainers.image.base.name".into(),
@@ -685,11 +783,12 @@ pub fn prepare_stage(
         layers: manifest_layers,
         annotations,
     };
-    validate_config(&config_file, &manifest, false)?;
+    let platform = validate_config(&config_file, &manifest, base.platform, false)?;
     let descriptor = store_bytes(root, &serde_json::to_vec(&manifest)?, MANIFEST)?;
     Ok(Image {
         digest: descriptor.digest.clone(),
         config: config_file.config,
+        platform,
         descriptor,
         manifest,
         rootfs: config_file.rootfs,
@@ -794,7 +893,7 @@ mod tests {
         let empty = tempfile::tempdir()?;
         let image = prepare_stage(
             store.path(),
-            &scratch(),
+            &scratch(ImagePlatform::freebsd_host()?),
             empty.path(),
             empty.path(),
             Config::default(),
@@ -832,7 +931,7 @@ mod tests {
         fs::write(after.path().join("fixture"), b"payload")?;
         let image = prepare_stage(
             store.path(),
-            &scratch(),
+            &scratch(ImagePlatform::freebsd_host()?),
             before.path(),
             after.path(),
             Config {
@@ -871,6 +970,75 @@ mod tests {
         let extracted = tempfile::tempdir()?;
         unpack(target.path(), &loaded, extracted.path())?;
         assert_eq!(fs::read(extracted.path().join("fixture"))?, b"payload");
+        Ok(())
+    }
+
+    #[test]
+    fn darwin_stage_and_archive_require_explicit_platform() -> Result<()> {
+        let store = tempfile::tempdir()?;
+        let target = tempfile::tempdir()?;
+        let empty = tempfile::tempdir()?;
+        let after = tempfile::tempdir()?;
+        fs::write(after.path().join("fixture"), b"darwin")?;
+        let platform = ImagePlatform::DarwinArm64;
+        let image = prepare_stage(
+            store.path(),
+            &scratch(platform),
+            empty.path(),
+            after.path(),
+            Config::default(),
+            BTreeMap::new(),
+        )?;
+        assert_eq!(image.platform(), ("darwin", "arm64"));
+        let config: ConfigFile =
+            serde_json::from_slice(&read_small_blob(store.path(), &image.manifest.config)?)?;
+        assert_eq!(config.os, "darwin");
+        assert_eq!(config.architecture, "arm64");
+        assert!(config.release.is_empty());
+
+        publish_stage(store.path(), "example:darwin", &image)?;
+        let mut bytes = Vec::new();
+        assert!(save(store.path(), "example:darwin", &mut bytes).is_err());
+        assert!(bytes.is_empty());
+        archive::save_for_platform(store.path(), "example:darwin", &mut bytes, platform)?;
+
+        let error = load(target.path(), bytes.as_slice()).unwrap_err();
+        assert!(error.to_string().contains("got darwin/arm64"));
+        assert!(list(target.path())?.is_empty());
+        let reference = archive::load_for_platform(target.path(), bytes.as_slice(), platform)?;
+        let resolved = resolve_for_platform(target.path(), &reference, platform)?;
+        assert_eq!(resolved.digest, image.digest);
+        assert_eq!(resolved.platform(), ("darwin", "arm64"));
+        let extracted = tempfile::tempdir()?;
+        unpack(target.path(), &resolved, extracted.path())?;
+        assert_eq!(fs::read(extracted.path().join("fixture"))?, b"darwin");
+        assert!(resolve(target.path(), &reference).is_err());
+        assert!(resolve_digest(target.path(), &image.digest).is_err());
+        assert_eq!(
+            resolve_digest_for_platform(target.path(), &image.digest, platform)?.platform(),
+            ("darwin", "arm64")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn darwin_stage_rejects_an_oci_user_override() -> Result<()> {
+        let store = tempfile::tempdir()?;
+        let empty = tempfile::tempdir()?;
+        let error = prepare_stage(
+            store.path(),
+            &scratch(ImagePlatform::DarwinArm64),
+            empty.path(),
+            empty.path(),
+            Config {
+                user: "0".into(),
+                ..Config::default()
+            },
+            BTreeMap::new(),
+        )
+        .err()
+        .context("Darwin accepted an OCI USER override")?;
+        assert!(error.to_string().contains("OCI USER is unsupported"));
         Ok(())
     }
 }

@@ -34,7 +34,6 @@ mod platform {
             unix::{ffi::OsStrExt, process::CommandExt},
         },
         process::{Command, Stdio},
-        sync::atomic::{AtomicBool, Ordering},
     };
 
     const JAIL: &str = "/usr/sbin/jail";
@@ -527,51 +526,6 @@ mod platform {
         )?;
         Ok(())
     }
-
-    static SIGNALLED: AtomicBool = AtomicBool::new(false);
-    extern "C" fn signal_handler(_: libc::c_int) {
-        SIGNALLED.store(true, Ordering::Relaxed);
-    }
-
-    pub(in super::super) struct Signals(Vec<(libc::c_int, libc::sigaction)>);
-
-    impl Signals {
-        pub(in super::super) fn install() -> Result<Self> {
-            SIGNALLED.store(false, Ordering::Relaxed);
-            let mut guard = Self(Vec::new());
-            for signum in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
-                // SAFETY: zero is a valid initial representation for sa_flags
-                // and the mask, which sigemptyset initializes before use.
-                let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
-                action.sa_sigaction = signal_handler as *const () as libc::sighandler_t;
-                let mut old = MaybeUninit::<libc::sigaction>::uninit();
-                // SAFETY: both pointers refer to appropriately sized local
-                // storage, and signal_handler is an extern C function.
-                unsafe {
-                    libc::sigemptyset(&mut action.sa_mask);
-                    if libc::sigaction(signum, &action, old.as_mut_ptr()) == -1 {
-                        return Err(io::Error::last_os_error().into());
-                    }
-                    guard.0.push((signum, old.assume_init()));
-                }
-            }
-            Ok(guard)
-        }
-
-        pub(in super::super) fn pending(&self) -> bool {
-            SIGNALLED.load(Ordering::Relaxed)
-        }
-    }
-
-    impl Drop for Signals {
-        fn drop(&mut self) {
-            for (signum, action) in &self.0 {
-                // SAFETY: this restores the initialized action returned by
-                // sigaction for the same signal before the workload started.
-                unsafe { libc::sigaction(*signum, action, std::ptr::null_mut()) };
-            }
-        }
-    }
 }
 
 #[cfg(any(target_os = "freebsd", test))]
@@ -706,17 +660,76 @@ mod platform {
     pub(in super::super) fn mounts_in(_: &Path) -> Result<Vec<Mount>> {
         Ok(Vec::new())
     }
+}
 
-    pub(in super::super) struct Signals;
+#[cfg(any(target_os = "freebsd", target_os = "macos"))]
+use std::{
+    io,
+    mem::MaybeUninit,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
-    impl Signals {
-        pub(in super::super) fn install() -> Result<Self> {
-            bail!("jail execution requires FreeBSD 15.1")
+#[cfg(any(target_os = "freebsd", target_os = "macos"))]
+static SIGNALLED: AtomicBool = AtomicBool::new(false);
+#[cfg(any(target_os = "freebsd", target_os = "macos"))]
+extern "C" fn signal_handler(_: libc::c_int) {
+    SIGNALLED.store(true, Ordering::Relaxed);
+}
+
+#[cfg(any(target_os = "freebsd", target_os = "macos"))]
+pub(super) struct Signals(Vec<(libc::c_int, libc::sigaction)>);
+
+#[cfg(any(target_os = "freebsd", target_os = "macos"))]
+impl Signals {
+    pub(super) fn install() -> Result<Self> {
+        SIGNALLED.store(false, Ordering::Relaxed);
+        let mut guard = Self(Vec::new());
+        for signum in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+            // SAFETY: zero is a valid initial representation for sa_flags
+            // and the mask, which sigemptyset initializes before use.
+            let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+            action.sa_sigaction = signal_handler as *const () as libc::sighandler_t;
+            let mut old = MaybeUninit::<libc::sigaction>::uninit();
+            // SAFETY: both pointers refer to appropriately sized local
+            // storage, and signal_handler is an extern C function.
+            unsafe {
+                libc::sigemptyset(&mut action.sa_mask);
+                if libc::sigaction(signum, &action, old.as_mut_ptr()) == -1 {
+                    return Err(io::Error::last_os_error().into());
+                }
+                guard.0.push((signum, old.assume_init()));
+            }
         }
+        Ok(guard)
+    }
 
-        pub(in super::super) fn pending(&self) -> bool {
-            false
+    pub(super) fn pending(&self) -> bool {
+        SIGNALLED.load(Ordering::Relaxed)
+    }
+}
+
+#[cfg(any(target_os = "freebsd", target_os = "macos"))]
+impl Drop for Signals {
+    fn drop(&mut self) {
+        for (signum, action) in &self.0 {
+            // SAFETY: this restores the initialized action returned by
+            // sigaction for the same signal before the workload started.
+            unsafe { libc::sigaction(*signum, action, std::ptr::null_mut()) };
         }
+    }
+}
+
+#[cfg(not(any(target_os = "freebsd", target_os = "macos")))]
+pub(super) struct Signals;
+
+#[cfg(not(any(target_os = "freebsd", target_os = "macos")))]
+impl Signals {
+    pub(super) fn install() -> Result<Self> {
+        bail!("jail execution requires FreeBSD 15.1")
+    }
+
+    pub(super) fn pending(&self) -> bool {
+        false
     }
 }
 

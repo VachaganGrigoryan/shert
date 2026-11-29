@@ -28,10 +28,15 @@ struct ArchiveEntry {
     annotations: BTreeMap<String, String>,
 }
 
-pub fn save(root: &Path, reference: &str, output: impl Write) -> Result<()> {
+pub(crate) fn save_for_platform(
+    root: &Path,
+    reference: &str,
+    output: impl Write,
+    platform: ImagePlatform,
+) -> Result<()> {
     let reference: oci_client::Reference = reference.parse()?;
     ensure!(reference.digest().is_none(), "save requires an image tag");
-    let image = resolve(root, &reference.whole())?;
+    let image = resolve_for_platform(root, &reference.whole(), platform)?;
     let mut archive = tar::Builder::new(output);
     append_metadata(
         &mut archive,
@@ -90,7 +95,11 @@ fn append(
     Ok(())
 }
 
-pub fn load(root: &Path, input: impl Read) -> Result<String> {
+pub(crate) fn load_for_platform(
+    root: &Path,
+    input: impl Read,
+    platform: ImagePlatform,
+) -> Result<String> {
     let cache = cache_dir(root)?;
     let staging = tempfile::tempdir_in(&cache)?;
     let mut layout: Option<Layout> = None;
@@ -178,6 +187,7 @@ pub fn load(root: &Path, input: impl Read) -> Result<String> {
         &item.descriptor.digest,
         &item.descriptor.media_type,
         &reference.whole(),
+        platform,
         remote::is_official_manifest(&item.descriptor.digest),
     )?;
     ensure!(

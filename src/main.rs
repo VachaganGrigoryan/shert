@@ -9,21 +9,24 @@ mod mapping;
 mod runtime;
 
 use std::collections::BTreeMap;
-use std::fs::File;
+use std::fs::{self, DirBuilder, File};
 use std::io::{self, Read};
 use std::net::Ipv4Addr;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand};
+use image::ImagePlatform;
 
 #[derive(Parser)]
-#[command(about = "Build OCI images and run them in FreeBSD jails")]
+#[command(about = "Build and run native OCI workloads")]
 struct Cli {
-    #[arg(long, global = true, default_value = "/var/db/shert")]
-    root: PathBuf,
+    /// Override the platform's default local Shert store.
+    #[arg(long, global = true)]
+    #[cfg_attr(target_os = "freebsd", arg(default_value = "/var/db/shert"))]
+    root: Option<PathBuf>,
     #[command(subcommand)]
     command: Action,
 }
@@ -150,6 +153,12 @@ enum Action {
     JailLaunch,
     #[command(name = "__health-probe", hide = true)]
     HealthProbe,
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[command(name = "__darwin-guardian", hide = true)]
+    DarwinGuardian,
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[command(name = "__darwin-payload", hide = true)]
+    DarwinPayload,
     Inspect {
         id: String,
     },
@@ -217,6 +226,20 @@ struct NetworkArgs {
 impl NetworkArgs {
     fn into_network(self, ports: Vec<String>) -> Result<runtime::Network> {
         runtime::network_selection(self.network, self.dns, ports)
+    }
+
+    fn into_network_for(
+        self,
+        platform: ImagePlatform,
+        ports: Vec<String>,
+    ) -> Result<runtime::Network> {
+        if platform == ImagePlatform::DarwinArm64 {
+            ensure!(
+                self.network == "none" && self.dns.is_empty() && ports.is_empty(),
+                "the macOS preview requires --network none, without --dns or --publish"
+            );
+        }
+        self.into_network(ports)
     }
 }
 
@@ -290,8 +313,9 @@ fn container_env(
 fn container_options(
     root: &Path,
     args: ContainerArgs,
+    platform: ImagePlatform,
 ) -> Result<(runtime::Network, runtime::Launch, image::Image)> {
-    let network = args.network.into_network(args.publish)?;
+    let network = args.network.into_network_for(platform, args.publish)?;
     let mounts = args
         .mounts
         .iter()
@@ -302,7 +326,7 @@ fn container_options(
                 .map(|value| runtime::MountSpec::parse_volume(value)),
         )
         .collect::<Result<Vec<_>>>()?;
-    let (launch, image) = container::resolve(
+    let (launch, image) = container::resolve_for_platform(
         root,
         container::CreateOptions {
             name: args.name,
@@ -323,16 +347,23 @@ fn container_options(
             mounts,
             ..Default::default()
         },
+        platform,
     )?;
     Ok((network, launch, image))
 }
 
-fn create(root: &Path, args: ContainerArgs) -> Result<String> {
+fn create(root: &Path, args: ContainerArgs, platform: ImagePlatform) -> Result<String> {
     let auto_remove = args.rm;
-    let (network, launch, image) = container_options(root, args)?;
-    runtime::create(root, auto_remove, network, launch, |path| {
-        image::unpack(root, &image, path)
-    })
+    let (network, launch, image) = container_options(root, args, platform)?;
+    let prepared = runtime::prepare_run_for_platform(
+        root,
+        auto_remove,
+        network,
+        launch,
+        |path| image::unpack(root, &image, path),
+        platform,
+    )?;
+    Ok(prepared.id().to_owned())
 }
 
 fn signal(value: &str) -> Result<i32> {
@@ -361,30 +392,134 @@ fn show(value: &serde_json::Value) -> Result<()> {
     Ok(())
 }
 
+fn native_platform() -> Result<ImagePlatform> {
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        return Ok(ImagePlatform::DarwinArm64);
+    }
+    ensure!(
+        cfg!(target_os = "freebsd"),
+        "Shert requires FreeBSD 15.1 or native Apple Silicon macOS"
+    );
+    ImagePlatform::freebsd_host()
+}
+
+fn validate_darwin_action(action: &Action) -> Result<()> {
+    let unsupported = match action {
+        Action::Serve { .. } => Some("Docker API socket"),
+        Action::Pull { .. }
+        | Action::Push { .. }
+        | Action::Login { .. }
+        | Action::Logout { .. }
+        | Action::Manifest { .. } => Some("registry operations"),
+        Action::Network { .. } => Some("managed networks"),
+        Action::Attach { .. } => Some("attach"),
+        Action::Restart { .. } => Some("restart"),
+        Action::Kill { .. } => Some("custom container signals"),
+        Action::JailLaunch | Action::HealthProbe => Some("FreeBSD helpers"),
+        Action::Exec { tty: true, .. } => Some("TTY exec"),
+        _ => None,
+    };
+    if let Some(capability) = unsupported {
+        anyhow::bail!("the macOS preview does not support {capability}");
+    }
+    Ok(())
+}
+
+fn store_path(requested: Option<PathBuf>, platform: ImagePlatform) -> Result<PathBuf> {
+    if let Some(path) = requested {
+        return Ok(path);
+    }
+    if platform != ImagePlatform::DarwinArm64 {
+        return Ok(PathBuf::from("/var/db/shert"));
+    }
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .context("set HOME to an absolute path or use --root with a private directory")?;
+    Ok(home.join("Library/Application Support/Shert"))
+}
+
+fn save_image(
+    root: &Path,
+    reference: &str,
+    output: impl io::Write,
+    platform: ImagePlatform,
+) -> Result<()> {
+    if platform == ImagePlatform::DarwinArm64 {
+        image::save_for_platform(root, reference, output, platform)
+    } else {
+        image::save(root, reference, output)
+    }
+}
+
+fn load_image(root: &Path, input: impl Read, platform: ImagePlatform) -> Result<String> {
+    if platform == ImagePlatform::DarwinArm64 {
+        image::load_for_platform(root, input, platform)
+    } else {
+        image::load(root, input)
+    }
+}
+
 fn execute(cli: Cli) -> Result<i32> {
     if matches!(cli.command, Action::Version) {
         println!("shert {}", env!("CARGO_PKG_VERSION"));
         return Ok(0);
     }
     if let Action::Doctor { network } = &cli.command {
-        return Ok(runtime::doctor::run(&cli.root, network.is_some()));
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if cfg!(target_arch = "aarch64") {
+            ensure!(
+                network.is_none(),
+                "the macOS preview does not support FreeBSD bridge networking"
+            );
+            return runtime::darwin::doctor();
+        }
+        return Ok(runtime::doctor::run(
+            cli.root
+                .as_deref()
+                .unwrap_or_else(|| Path::new("/var/db/shert")),
+            network.is_some(),
+        ));
     }
     if let Action::Compose(options) = &cli.command
         && options.is_config()
     {
         return options.config();
     }
-    ensure!(cfg!(target_os = "freebsd"), "Shert requires FreeBSD 15.1");
-    if matches!(cli.command, Action::JailLaunch) {
-        return runtime::jail_launch();
+    let platform = native_platform()?;
+    let darwin = platform == ImagePlatform::DarwinArm64;
+    if darwin {
+        ensure!(
+            !rustix::process::geteuid().is_root(),
+            "the macOS preview requires the invoking user's identity, without sudo"
+        );
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        match cli.command {
+            Action::DarwinGuardian => return runtime::darwin::guard(),
+            Action::DarwinPayload => return runtime::darwin::payload(),
+            _ => {}
+        }
+        ensure!(
+            std::env::var_os("SHERT_EXPERIMENTAL_DARWIN").as_deref()
+                == Some(std::ffi::OsStr::new("1")),
+            "set SHERT_EXPERIMENTAL_DARWIN=1 to use the macOS developer preview"
+        );
+        validate_darwin_action(&cli.command)?;
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        runtime::darwin::restore_child_waiting()?;
+    } else {
+        if matches!(cli.command, Action::JailLaunch) {
+            return runtime::jail_launch();
+        }
+        ensure!(
+            rustix::process::geteuid().is_root(),
+            "this command requires root"
+        );
+        if matches!(cli.command, Action::HealthProbe) {
+            return runtime::health_probe();
+        }
     }
-    ensure!(
-        rustix::process::geteuid().is_root(),
-        "this command requires root"
-    );
-    if matches!(cli.command, Action::HealthProbe) {
-        return runtime::health_probe();
-    }
+    let requested_root = store_path(cli.root, platform)?;
     let saved_project = match &cli.command {
         Action::Compose(options) => options.saved_project()?.is_some(),
         _ => false,
@@ -393,15 +528,30 @@ fn execute(cli: Cli) -> Result<i32> {
         matches!(&cli.command, Action::Compose(options) if options.reads_prepared());
     if saved_project || reads_prepared {
         ensure!(
-            cli.root.is_dir(),
+            requested_root.is_dir(),
             "no prepared Compose project in {}",
-            cli.root.display()
+            requested_root.display()
         );
+    } else if darwin {
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&requested_root)
+            .context("create private macOS Shert store")?;
     } else {
-        std::fs::create_dir_all(&cli.root)?;
+        fs::create_dir_all(&requested_root)?;
     }
-    let root = cli.root.canonicalize().context("resolve Shert store")?;
-    validate_store(&root)?;
+    if darwin {
+        validate_darwin_store(&requested_root)?;
+    }
+    let root = requested_root
+        .canonicalize()
+        .context("resolve Shert store")?;
+    if darwin {
+        mark_darwin_store(&root)?;
+    } else {
+        validate_store(&root)?;
+    }
     if let Action::Supervise { ref id } = cli.command {
         return runtime::supervise(&root, id);
     }
@@ -410,7 +560,7 @@ fn execute(cli: Cli) -> Result<i32> {
     }
     match cli.command {
         Action::Version | Action::Doctor { .. } => unreachable!(),
-        Action::Compose(options) => return options.execute(&root),
+        Action::Compose(options) => return options.execute_for_platform(&root, platform),
         Action::Serve { socket } => docker_api::serve(&root, &socket)?,
         Action::Pull { reference } => println!("{}", image::pull(&root, &reference)?),
         Action::Push { reference } => println!("{}", image::push(&root, &reference)?),
@@ -420,7 +570,13 @@ fn execute(cli: Cli) -> Result<i32> {
                 println!("{reference}\t{digest}");
             }
         }
-        Action::Tag { source, target } => image::tag(&root, &source, &target)?,
+        Action::Tag { source, target } => {
+            if darwin {
+                image::tag_for_platform(&root, &source, &target, platform)?;
+            } else {
+                image::tag(&root, &source, &target)?;
+            }
+        }
         Action::Rmi { reference } => image::remove(&root, &reference)?,
         Action::Save { output, reference } => match output {
             Some(path) => {
@@ -429,16 +585,16 @@ fn execute(cli: Cli) -> Result<i32> {
                     .filter(|parent| !parent.as_os_str().is_empty())
                     .unwrap_or_else(|| Path::new("."));
                 let mut archive = tempfile::NamedTempFile::new_in(parent)?;
-                image::save(&root, &reference, archive.as_file_mut())?;
+                save_image(&root, &reference, archive.as_file_mut(), platform)?;
                 archive.as_file().sync_all()?;
                 archive.persist(path)?;
             }
-            None => image::save(&root, &reference, io::stdout().lock())?,
+            None => save_image(&root, &reference, io::stdout().lock(), platform)?,
         },
         Action::Load { input } => {
             let reference = match input {
-                Some(path) => image::load(&root, File::open(path)?)?,
-                None => image::load(&root, io::stdin().lock())?,
+                Some(path) => load_image(&root, File::open(path)?, platform)?,
+                None => load_image(&root, io::stdin().lock(), platform)?,
             };
             println!("{reference}");
         }
@@ -477,15 +633,15 @@ fn execute(cli: Cli) -> Result<i32> {
             build_args: args,
             network,
             target,
-            platform,
+            platform: requested_platform,
             no_cache,
             named_contexts,
         } => {
             let arguments = build::build_args(&args, |key| std::env::var_os(key))?;
-            let network = network.into_network(Vec::new())?;
+            let network = network.into_network_for(platform, Vec::new())?;
             println!(
                 "{}",
-                build::build(
+                build::build_for_platform(
                     &root,
                     build::Options {
                         file: file.as_deref(),
@@ -494,20 +650,25 @@ fn execute(cli: Cli) -> Result<i32> {
                         arguments,
                         network,
                         target: target.as_deref(),
-                        platform: platform.as_deref(),
+                        platform: requested_platform.as_deref(),
                         no_cache,
-                        named_contexts
-                    }
+                        named_contexts,
+                    },
+                    platform,
                 )?
             )
         }
         Action::Run(args) => {
             let (detach, auto_remove) = (args.detach, args.rm);
-            let (network, launch, image) = container_options(&root, args)?;
-            let prepared: runtime::PreparedContainer =
-                runtime::prepare_run(&root, auto_remove, network, launch, |path| {
-                    image::unpack(&root, &image, path)
-                })?;
+            let (network, launch, image) = container_options(&root, args, platform)?;
+            let prepared: runtime::PreparedContainer = runtime::prepare_run_for_platform(
+                &root,
+                auto_remove,
+                network,
+                launch,
+                |path| image::unpack(&root, &image, path),
+                platform,
+            )?;
             let id = prepared.id().to_owned();
             if !detach {
                 eprintln!("container_id={id}");
@@ -524,7 +685,7 @@ fn execute(cli: Cli) -> Result<i32> {
                 !args.detach && !args.rm,
                 "create does not accept --detach or --rm"
             );
-            println!("{}", create(&root, args)?);
+            println!("{}", create(&root, args, platform)?);
         }
         Action::Start { id, attach } => {
             if attach {
@@ -582,6 +743,8 @@ fn execute(cli: Cli) -> Result<i32> {
             NetworkAction::Rm { name } => runtime::network_rm(&root, &name)?,
         },
         Action::Supervise { .. } | Action::JailLaunch | Action::HealthProbe => unreachable!(),
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        Action::DarwinGuardian | Action::DarwinPayload => unreachable!(),
         Action::Inspect { id } => println!(
             "{}",
             serde_json::to_string_pretty(&runtime::inspect(&root, &id)?)?
@@ -593,12 +756,56 @@ fn execute(cli: Cli) -> Result<i32> {
     Ok(0)
 }
 
+const DARWIN_STORE_MARKER: &str = ".darwin-store";
+const DARWIN_STORE_VERSION: &[u8] = b"darwin/arm64 1\n";
+
+fn mark_darwin_store(root: &Path) -> Result<()> {
+    use std::io::Write;
+    let marker = root.join(DARWIN_STORE_MARKER);
+    let store = fs::File::open(root)?;
+    store.lock()?;
+    if !marker.try_exists()? {
+        ensure!(
+            fs::read_dir(root)?.next().transpose()?.is_none(),
+            "Darwin requires a separate empty store for initialization"
+        );
+        let mut temporary = tempfile::NamedTempFile::new_in(root)?;
+        temporary.write_all(DARWIN_STORE_VERSION)?;
+        temporary.as_file().sync_all()?;
+        temporary.persist_noclobber(&marker)?;
+        store.sync_all()?;
+    }
+    ensure!(
+        fs::symlink_metadata(&marker)?.is_file(),
+        "invalid Darwin store marker"
+    );
+    ensure!(
+        fs::read(&marker)? == DARWIN_STORE_VERSION,
+        "unsupported Darwin store format"
+    );
+    Ok(())
+}
+
 fn validate_store(root: &Path) -> Result<()> {
-    use std::os::unix::fs::MetadataExt;
-    let meta = std::fs::metadata(root)?;
+    ensure!(
+        !root.join(DARWIN_STORE_MARKER).try_exists()?,
+        "Darwin store cannot be used by FreeBSD"
+    );
+    let meta = fs::metadata(root)?;
     ensure!(
         meta.is_dir() && meta.uid() == 0 && meta.permissions().mode() & 0o022 == 0,
         "Shert store must be a directory owned by root without group/other writes"
+    );
+    Ok(())
+}
+
+fn validate_darwin_store(root: &Path) -> Result<()> {
+    let metadata = fs::symlink_metadata(root)?;
+    ensure!(
+        metadata.is_dir()
+            && metadata.uid() == rustix::process::geteuid().as_raw()
+            && metadata.permissions().mode() & 0o7777 == 0o700,
+        "macOS Shert store must be a real directory owned by the invoking user with mode 0700"
     );
     Ok(())
 }
@@ -652,5 +859,42 @@ mod tests {
                 dns: vec![Ipv4Addr::new(1, 1, 1, 1)]
             })
         );
+    }
+
+    #[test]
+    fn darwin_preview_rejects_unavailable_capabilities() -> Result<()> {
+        for args in [
+            vec!["shert", "serve", "--socket", "sock"],
+            vec!["shert", "pull", "image"],
+            vec!["shert", "exec", "-t", "container", "./bin/tool"],
+        ] {
+            assert!(validate_darwin_action(&Cli::try_parse_from(args)?.command).is_err());
+        }
+        let cli = Cli::try_parse_from(["shert", "run", "--network", "bridge", "image"])?;
+        let Action::Run(args) = cli.command else {
+            unreachable!()
+        };
+        assert!(
+            args.network
+                .into_network_for(ImagePlatform::DarwinArm64, args.publish)
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn darwin_store_requires_private_real_directory() -> Result<()> {
+        let parent = tempfile::tempdir()?;
+        let store = parent.path().join("store");
+        DirBuilder::new().mode(0o700).create(&store)?;
+        validate_darwin_store(&store)?;
+
+        let link = parent.path().join("link");
+        std::os::unix::fs::symlink(&store, &link)?;
+        assert!(validate_darwin_store(&link).is_err());
+
+        fs::set_permissions(&store, fs::Permissions::from_mode(0o750))?;
+        assert!(validate_darwin_store(&store).is_err());
+        Ok(())
     }
 }

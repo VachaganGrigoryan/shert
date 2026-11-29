@@ -57,12 +57,19 @@ These items can proceed alongside M5 once M4.2 passes.
 
 ## M5 Native macOS
 
-**Planned.** Apple Silicon macOS is the next target. The macOS backend will run `darwin/arm64` Mach-O workloads directly on the host's XNU kernel. Images will carry the workload and its dependencies and use the host's macOS system libraries.
+**Developer preview.** Shert runs `darwin/arm64` Mach-O workloads on Apple
+Silicon using the host XNU kernel and macOS system libraries. The preview
+runs as the invoking user. [Installation](INSTALL-MACOS.md) · [Validation](M5-VALIDATION.md)
 
-1. **Separate the runtime from the shared engine.** Start from the verified FreeBSD M4.2 baseline. Make the target OS and architecture explicit in image selection, build output, and cache keys. Put create, start, exec, wait, stop, and recovery behind a runtime interface. Share the CLI, OCI store, registry client, Dockerfile parser, and Compose frontend across backends. Rerun the FreeBSD gates through M4.2 on `amd64` and `arm64` after moving the jail implementation behind that interface.
-2. **Run a Darwin image end to end.** Load a local `darwin/arm64` OCI archive containing a small Mach-O fixture. Run `shert run --rm hello-darwin` on an Apple Silicon Mac and verify that the fixture reports `Darwin` and `arm64`, that stdout and stderr reach the terminal, and that Shert returns the workload's exit code. Use a separate named container to verify `inspect`, `logs`, `exec`, `stop`, and removal. Build the same fixture source for FreeBSD and run it in a jail.
-3. **Verify isolation and cleanup.** Use the deprecated `sandbox-exec` launcher to prototype a Seatbelt policy per container with scoped filesystem access and `--network none`. Run two instances and verify that each can write its own state, that reads of the other instance's state and a host test file are denied, and that direct TCP connections are blocked. Apply the same policy to `exec` and verify that a sandbox setup failure aborts launch. Exercise failed starts, interrupted cleanup, and a descendant that creates a new session. Evaluate a signed App Sandbox helper against those same checks before claiming supported distribution. [Apple App Sandbox](https://developer.apple.com/documentation/security/discovering-and-diagnosing-app-sandbox-violations)
-4. **Build and run a local service.** Build the fixture from a `Shertfile` using `FROM scratch`, `COPY`, and `CMD`, then verify a sandboxed `RUN` step. Confirm named-volume data survives container removal and recreation. Publish a service on Mac localhost through a Shert-owned relay to the workload's Unix socket. Exercise `compose up`, `logs`, and `down` with the capabilities verified on macOS.
+1. Carry the explicit image platform through the shared engine. Keep a
+   separate Darwin image store and retain compatibility with the installed
+   FreeBSD engine, packages, and stores.
+2. Load and run a local Darwin OCI image with scoped file access and no
+   direct networking. Allow fork/exec children while blocking session
+   changes and `posix_spawn`. Verify cleanup for interrupted supervision
+   and detached-child attempts before publishing the preview.
+3. Build a native `Shertfile` with exec-form `RUN`, persist named-volume data,
+   and run a local Compose service through the Shert loopback relay.
 
 ## M6 Native Linux
 

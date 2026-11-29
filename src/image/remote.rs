@@ -151,6 +151,7 @@ pub fn pull(root: &Path, reference: &str) -> Result<String> {
         validate_config(
             &config,
             &manifest,
+            ImagePlatform::freebsd_host()?,
             is_official_base(&reference) || is_official_manifest(&sha256(&bytes)),
         )?;
         for (descriptor, diff_id) in manifest.layers.iter().zip(&config.rootfs.diff_ids) {
@@ -384,17 +385,9 @@ async fn native_index_entry(
     );
     fetch_blob(root, client, source, &manifest.config).await?;
     let cfg: ConfigFile = serde_json::from_slice(&read_small_blob(root, &manifest.config)?)?;
-    ensure!(
-        matches!(cfg.architecture.as_str(), "amd64" | "arm64"),
-        "unsupported index child architecture {}",
-        cfg.architecture
-    );
-    validate_platform(
-        &cfg,
-        &manifest,
-        &cfg.architecture,
-        is_official_manifest(&digest),
-    )?;
+    let platform = ImagePlatform::from_oci("freebsd", &cfg.architecture)
+        .with_context(|| format!("unsupported index child architecture {}", cfg.architecture))?;
+    validate_config(&cfg, &manifest, platform, is_official_manifest(&digest))?;
     for layer in &manifest.layers {
         ensure!(
             client.blob_exists(source, &layer.digest).await?,
