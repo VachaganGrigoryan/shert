@@ -4,14 +4,27 @@ The preview runs `darwin/arm64` Mach-O workloads on the host macOS kernel.
 Use a regular user account on an Apple Silicon Mac. The initial validation
 target is macOS 27.2.1 build `26B131`.
 
+## Install with Homebrew
+
+Install the engine and its paired frontend from the
+[Shert Homebrew tap](https://github.com/VachaganGrigoryan/homebrew-tap).
+
+```sh
+brew install vachagangrigoryan/tap/shert
+export SHERT_EXPERIMENTAL_DARWIN=1
+shert doctor
+```
+
+## Install from the release archive
+
 Download the arm64 archive and `SHA256SUMS` from the [GitHub releases](
 https://github.com/VachaganGrigoryan/shert/releases). Check the archive before
-extracting it. Set `archive` to the downloaded filename.
+extracting it.
 
 ```sh
 shasum -a 256 -c SHA256SUMS
 mkdir -p "$HOME/.local/shert"
-tar -xzf "$archive" -C "$HOME/.local/shert"
+tar -xzf shert-0.1.0-macos-arm64.tar.gz -C "$HOME/.local/shert"
 export PATH="$HOME/.local/shert:$PATH"
 export SHERT_EXPERIMENTAL_DARWIN=1
 shert doctor
