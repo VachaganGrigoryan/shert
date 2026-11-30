@@ -39,25 +39,27 @@ struct Platform {
 }
 
 impl Index {
-    fn select(self, reference: &Reference) -> Result<Descriptor> {
+    fn select(self, reference: &Reference, platform: ImagePlatform) -> Result<Descriptor> {
         ensure!(self.schema_version == 2, "unsupported image index schema");
-        let arch = architecture()?;
+        let (os, arch) = platform.parts();
         let mut matches = self.manifests.into_iter().filter(|entry| {
             entry
                 .platform
                 .as_ref()
-                .is_some_and(|p| p.os == "freebsd" && p.architecture == arch)
+                .is_some_and(|p| p.os == os && p.architecture == arch)
                 && MANIFESTS.contains(&entry.descriptor.media_type.as_str())
         });
-        let selected = matches.next().ok_or_else(|| {
-            NotFreeBsd(format!(
-                "{reference} has no freebsd/{arch} image; a Linux base image needs an exact \
-                     mapping rule in shert-images.toml at the build context root"
+        let selected = matches.next().ok_or_else(|| match platform {
+            ImagePlatform::FreeBsdAmd64 | ImagePlatform::FreeBsdArm64 => NotFreeBsd(format!(
+                "{reference} has no {platform} image; a Linux base image needs an exact \
+                 mapping rule in shert-images.toml at the build context root"
             ))
+            .into(),
+            ImagePlatform::DarwinArm64 => anyhow::anyhow!("{reference} has no {platform} image"),
         })?;
         ensure!(
             matches.next().is_none(),
-            "image index has multiple freebsd/{arch} manifests"
+            "image index has multiple {platform} manifests"
         );
         Ok(selected.descriptor)
     }
@@ -114,7 +116,7 @@ pub(super) fn is_official_manifest(digest: &str) -> bool {
     )
 }
 
-pub fn pull(root: &Path, reference: &str) -> Result<String> {
+pub(crate) fn pull(root: &Path, reference: &str, platform: ImagePlatform) -> Result<String> {
     let reference: Reference = reference.parse()?;
     tokio::runtime::Runtime::new()?.block_on(async {
         let client = authorized_client(root, &reference, RegistryOperation::Pull).await?;
@@ -124,7 +126,8 @@ pub fn pull(root: &Path, reference: &str) -> Result<String> {
         verify_remote_manifest(&reference, &initial, &digest)?;
         let document: serde_json::Value = serde_json::from_slice(&initial)?;
         let (bytes, fallback_type) = if document.get("manifests").is_some() {
-            let selected = serde_json::from_value::<Index>(document)?.select(&reference)?;
+            let selected =
+                serde_json::from_value::<Index>(document)?.select(&reference, platform)?;
             digest_hex(&selected.digest)?;
             let child_ref = reference.clone_with_digest(selected.digest.clone());
             let (bytes, reported) = client
@@ -151,7 +154,7 @@ pub fn pull(root: &Path, reference: &str) -> Result<String> {
         validate_config(
             &config,
             &manifest,
-            ImagePlatform::freebsd_host()?,
+            platform,
             is_official_base(&reference) || is_official_manifest(&sha256(&bytes)),
         )?;
         for (descriptor, diff_id) in manifest.layers.iter().zip(&config.rootfs.diff_ids) {
@@ -165,13 +168,13 @@ pub fn pull(root: &Path, reference: &str) -> Result<String> {
     })
 }
 
-pub fn push(root: &Path, reference: &str) -> Result<String> {
+pub(crate) fn push(root: &Path, reference: &str, platform: ImagePlatform) -> Result<String> {
     let destination: Reference = reference.parse()?;
     ensure!(
         destination.digest().is_none(),
         "push destination must be a tag"
     );
-    let image = resolve(root, reference)?;
+    let image = resolve_for_platform(root, reference, platform)?;
     tokio::runtime::Runtime::new()?.block_on(async {
         let client = authorized_client(root, &destination, RegistryOperation::Push).await?;
         for descriptor in image.manifest.layers.iter().chain([&image.manifest.config]) {
@@ -509,6 +512,7 @@ mod tests {
 
     #[test]
     fn index_platform_is_exact() {
+        let freebsd = ImagePlatform::freebsd_host().unwrap();
         let arch = architecture().unwrap();
         let desc = |id: &str, os: &str, architecture: &str| {
             serde_json::json!({
@@ -520,22 +524,30 @@ mod tests {
         };
         let doc = serde_json::json!({
             "schemaVersion": 2,
-            "manifests": [desc("linux", "linux", arch), desc("wrong", "freebsd", "386"), desc("correct", "freebsd", arch)]
+            "manifests": [desc("linux", "linux", arch), desc("wrong", "freebsd", "386"), desc("correct", "freebsd", arch), desc("darwin", "darwin", "arm64")]
         });
         let reference: Reference = "alpine:3.24.4".parse().unwrap();
         assert_eq!(
-            serde_json::from_value::<Index>(doc)
+            serde_json::from_value::<Index>(doc.clone())
                 .unwrap()
-                .select(&reference)
+                .select(&reference, freebsd)
                 .unwrap()
                 .digest,
             "correct"
+        );
+        assert_eq!(
+            serde_json::from_value::<Index>(doc)
+                .unwrap()
+                .select(&reference, ImagePlatform::DarwinArm64)
+                .unwrap()
+                .digest,
+            "darwin"
         );
         let linux =
             serde_json::json!({"schemaVersion": 2, "manifests": [desc("linux", "linux", arch)]});
         let message = serde_json::from_value::<Index>(linux)
             .unwrap()
-            .select(&reference)
+            .select(&reference, freebsd)
             .unwrap_err()
             .to_string();
         assert!(

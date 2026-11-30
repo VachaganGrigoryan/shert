@@ -406,15 +406,10 @@ fn native_platform() -> Result<ImagePlatform> {
 fn validate_darwin_action(action: &Action) -> Result<()> {
     let unsupported = match action {
         Action::Serve { .. } => Some("Docker API socket"),
-        Action::Pull { .. }
-        | Action::Push { .. }
-        | Action::Login { .. }
-        | Action::Logout { .. }
-        | Action::Manifest { .. } => Some("registry operations"),
+        Action::Manifest {
+            action: ManifestAction::Create { .. } | ManifestAction::Push { .. },
+        } => Some("publishing multi-architecture indexes"),
         Action::Network { .. } => Some("managed networks"),
-        Action::Attach { .. } => Some("attach"),
-        Action::Restart { .. } => Some("restart"),
-        Action::Kill { .. } => Some("custom container signals"),
         Action::JailLaunch | Action::HealthProbe => Some("FreeBSD helpers"),
         Action::Exec { tty: true, .. } => Some("TTY exec"),
         _ => None,
@@ -472,7 +467,8 @@ fn execute(cli: Cli) -> Result<i32> {
                 network.is_none(),
                 "the macOS preview does not support FreeBSD bridge networking"
             );
-            return runtime::darwin::doctor();
+            let root = store_path(cli.root, ImagePlatform::DarwinArm64)?;
+            return Ok(runtime::doctor::run_darwin(&root));
         }
         return Ok(runtime::doctor::run(
             cli.root
@@ -548,7 +544,12 @@ fn execute(cli: Cli) -> Result<i32> {
         .canonicalize()
         .context("resolve Shert store")?;
     if darwin {
-        mark_darwin_store(&root)?;
+        if reads_prepared {
+            let marker = root.join(DARWIN_STORE_MARKER);
+            verify_darwin_store_marker(&marker, fs::symlink_metadata(&marker)?)?;
+        } else {
+            mark_darwin_store(&root)?;
+        }
     } else {
         validate_store(&root)?;
     }
@@ -562,8 +563,8 @@ fn execute(cli: Cli) -> Result<i32> {
         Action::Version | Action::Doctor { .. } => unreachable!(),
         Action::Compose(options) => return options.execute_for_platform(&root, platform),
         Action::Serve { socket } => docker_api::serve(&root, &socket)?,
-        Action::Pull { reference } => println!("{}", image::pull(&root, &reference)?),
-        Action::Push { reference } => println!("{}", image::push(&root, &reference)?),
+        Action::Pull { reference } => println!("{}", image::pull(&root, &reference, platform)?),
+        Action::Push { reference } => println!("{}", image::push(&root, &reference, platform)?),
         Action::Images => {
             println!("REFERENCE\tDIGEST");
             for (reference, digest) in image::list(&root)? {
@@ -775,15 +776,34 @@ fn mark_darwin_store(root: &Path) -> Result<()> {
         temporary.persist_noclobber(&marker)?;
         store.sync_all()?;
     }
+    verify_darwin_store_marker(&marker, fs::symlink_metadata(&marker)?)
+}
+
+fn verify_darwin_store_marker(marker: &Path, metadata: fs::Metadata) -> Result<()> {
+    ensure!(metadata.is_file(), "invalid Darwin store marker");
     ensure!(
-        fs::symlink_metadata(&marker)?.is_file(),
-        "invalid Darwin store marker"
-    );
-    ensure!(
-        fs::read(&marker)? == DARWIN_STORE_VERSION,
+        metadata.len() == DARWIN_STORE_VERSION.len() as u64
+            && fs::read(marker)? == DARWIN_STORE_VERSION,
         "unsupported Darwin store format"
     );
     Ok(())
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn check_darwin_store(root: &Path) -> Result<()> {
+    validate_darwin_store(root)?;
+    let marker = root.join(DARWIN_STORE_MARKER);
+    match fs::symlink_metadata(&marker) {
+        Ok(metadata) => verify_darwin_store_marker(&marker, metadata),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            ensure!(
+                fs::read_dir(root)?.next().transpose()?.is_none(),
+                "Darwin requires a separate empty store for initialization"
+            );
+            Ok(())
+        }
+        Err(error) => Err(error).context("inspect Darwin store marker"),
+    }
 }
 
 fn validate_store(root: &Path) -> Result<()> {
@@ -865,7 +885,7 @@ mod tests {
     fn darwin_preview_rejects_unavailable_capabilities() -> Result<()> {
         for args in [
             vec!["shert", "serve", "--socket", "sock"],
-            vec!["shert", "pull", "image"],
+            vec!["shert", "manifest", "push", "image"],
             vec!["shert", "exec", "-t", "container", "./bin/tool"],
         ] {
             assert!(validate_darwin_action(&Cli::try_parse_from(args)?.command).is_err());

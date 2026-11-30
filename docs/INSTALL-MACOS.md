@@ -32,8 +32,11 @@ shert doctor
 
 Keep `shert` and `shert-frontend` in the same directory. The default image and
 container store is `~/Library/Application Support/Shert`. Use `--root` to select
-a separate user-owned mode-0700 store. For named containers, use a short store
-path if the macOS Unix control socket path exceeds its limit.
+a separate user-owned mode-0700 store. On builds with the expanded diagnostics,
+`shert doctor` checks the launcher, paired frontend and store readiness without
+creating the store. Pass `--root` before `doctor` to check a different location.
+For named containers on preview 1, use a short store path if the macOS Unix
+control socket path exceeds its limit.
 
 ## Run a native workload
 
@@ -75,3 +78,11 @@ A Compose service can opt into one explicit `127.0.0.1:HOST:TARGET` TCP mapping.
 Shert passes the service its Unix listening descriptor in `SHERT_LISTEN_FD`.
 See the [native Compose gate](../validation/macos/compose-smoke.sh) for a small
 service and named-volume example.
+
+## Native images and registry use
+
+Current source builds of the preview support `shert login`, `pull`, `push`
+and `manifest inspect` for native images. Image selection requires
+`darwin/arm64`. A build or Compose project can fetch a missing image
+when the reference is pinned by digest. Pull a mutable tag explicitly
+before using it in a native build or Compose project.

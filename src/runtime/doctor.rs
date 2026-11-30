@@ -25,6 +25,34 @@ impl Report {
 
 pub(crate) fn run(root: &Path, bridge: bool) -> i32 {
     let mut report = Report::default();
+    check_frontend(&mut report);
+    check_host(&mut report, bridge);
+    report.check(
+        "store",
+        "Use --root to select a root-owned, writable store",
+        store(root, crate::validate_store),
+    );
+    if report.failed { 125 } else { 0 }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub(crate) fn run_darwin(root: &Path) -> i32 {
+    let mut report = Report::default();
+    report.check(
+        "Darwin",
+        "Use a regular user on Apple Silicon macOS with the Seatbelt launcher available",
+        super::darwin::check_launcher(),
+    );
+    check_frontend(&mut report);
+    report.check(
+        "macOS store",
+        "Use --root to select an empty or initialized private Darwin store",
+        store(root, crate::check_darwin_store),
+    );
+    if report.failed { 125 } else { 0 }
+}
+
+fn check_frontend(report: &mut Report) {
     report.check(
         "frontend",
         "Install the matching Shert frontend beside shert",
@@ -39,16 +67,9 @@ pub(crate) fn run(root: &Path, bridge: bool) -> i32 {
             ))
         })(),
     );
-    check_host(&mut report, bridge);
-    report.check(
-        "store",
-        "Use --root to select a root-owned, writable store",
-        store(root),
-    );
-    if report.failed { 125 } else { 0 }
 }
 
-fn store(root: &Path) -> Result<String> {
+fn store(root: &Path, validate: impl FnOnce(&Path) -> Result<()>) -> Result<String> {
     let requested = std::path::absolute(root)?;
     let mut candidate = requested.as_path();
     loop {
@@ -66,7 +87,7 @@ fn store(root: &Path) -> Result<String> {
         .canonicalize()
         .with_context(|| format!("resolve {}", candidate.display()))?;
     if candidate == requested {
-        crate::validate_store(&existing)?;
+        validate(&requested)?;
     } else {
         ensure!(
             existing.is_dir(),

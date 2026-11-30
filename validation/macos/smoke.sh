@@ -17,6 +17,7 @@ umask 077
 store=$work/build-store
 tcp_control=
 crash_supervisor=
+control_waiter=
 
 shert() {
     "$work/bin/shert" --root "$store" "$@"
@@ -31,6 +32,10 @@ cleanup() {
     fi
     if [ -n "$crash_supervisor" ]; then
         wait "$crash_supervisor" || :
+    fi
+    if [ -n "$control_waiter" ]; then
+        kill "$control_waiter" 2>/dev/null || :
+        wait "$control_waiter" || :
     fi
     if [ -x "$work/bin/shert" ] && [ -d "$store" ]; then
         for name in m5-live-a m5-live-b m5-crash; do
@@ -69,7 +74,8 @@ RECIPE
 shert build --platform darwin/arm64 --network none --no-cache \
     -t hello-darwin "$work/context"
 shert save -o "$work/hello-darwin.tar" hello-darwin
-store=$work/load-store
+# Make the container control pathname exceed Darwin's sockaddr_un limit.
+store=$work/long-store-path-for-the-macos-container-control-socket-check
 shert load -i "$work/hello-darwin.tar"
 echo "PASS native build, save, and load into a separate store"
 
@@ -147,7 +153,14 @@ shert exec m5-live-a /bin/hello fork \
 [ "$status" -eq 37 ]
 grep -Fx 'hello from Darwin arm64' "$work/exec.stdout"
 grep -Fx 'hello stderr' "$work/exec.stderr"
+"$work/bin/shert" --root "$store" wait m5-live-a >"$work/live.exit" &
+control_waiter=$!
+sleep 0.2
+kill -0 "$control_waiter"
 shert stop m5-live-a
+wait "$control_waiter"
+control_waiter=
+[ "$(cat "$work/live.exit")" -eq 143 ]
 [ "$(shert wait m5-live-a)" -eq 143 ]
 shert rm m5-live-a
 shert inspect m5-live-b >"$work/second.json"
@@ -156,7 +169,7 @@ shert stop m5-live-b
 [ "$(shert wait m5-live-b)" -eq 143 ]
 shert rm m5-live-b
 [ "$(shert ps -a)" = '[]' ]
-echo "PASS detached inspect, logs, fork/exec exit 37, stop/wait 143, and group isolation"
+echo "PASS detached inspect, logs, fork/exec exit 37, live wait on a long store path, stop/wait 143, and group isolation"
 
 status=0
 (

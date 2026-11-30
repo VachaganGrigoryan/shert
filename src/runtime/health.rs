@@ -2,6 +2,7 @@ use super::*;
 
 const PROBE_SCHEDULING_SLACK: Duration = Duration::from_millis(100);
 const HEALTH_OBSERVATION_SLACK: Duration = Duration::from_millis(100);
+const DARWIN_DRAIN_BUDGET: Duration = Duration::from_secs(8);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HealthSpec {
@@ -32,6 +33,19 @@ impl HealthSpec {
     }
 
     pub fn wait_budget(&self) -> Result<Duration> {
+        self.wait_budget_with_cleanup(Duration::ZERO)
+    }
+
+    pub fn wait_budget_for(&self, platform: ImagePlatform) -> Result<Duration> {
+        let cleanup = if platform == ImagePlatform::DarwinArm64 {
+            DARWIN_DRAIN_BUDGET
+        } else {
+            Duration::ZERO
+        };
+        self.wait_budget_with_cleanup(cleanup)
+    }
+
+    fn wait_budget_with_cleanup(&self, cleanup: Duration) -> Result<Duration> {
         // A probe can finish after its grace period. Allow another round
         // plus the launch, supervisor and Compose observation polling delays.
         let interval = if self.start_period.is_zero() {
@@ -41,6 +55,7 @@ impl HealthSpec {
         };
         let budget = interval
             .checked_add(self.timeout)
+            .and_then(|round| round.checked_add(cleanup))
             .and_then(|round| round.checked_add(PROBE_SCHEDULING_SLACK))
             .and_then(|round| round.checked_mul(self.retries)?.checked_add(round))
             .and_then(|rounds| self.start_period.checked_add(rounds))
@@ -133,41 +148,30 @@ pub(super) use freebsd::Monitor;
 #[cfg(target_os = "freebsd")]
 pub use freebsd::health_probe;
 
-#[cfg(target_os = "freebsd")]
-mod freebsd {
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod darwin;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub(super) use darwin::DarwinMonitor;
+
+#[cfg(any(
+    target_os = "freebsd",
+    all(target_os = "macos", target_arch = "aarch64")
+))]
+mod schedule {
     use super::*;
-    use rustix::process::{WaitOptions, set_reaper_status, wait};
-    use std::{
-        io::{BufRead, BufReader},
-        os::{
-            fd::{FromRawFd, OwnedFd},
-            unix::{net::UnixStream, process::ExitStatusExt},
-        },
-        process::{Command, ExitStatus, Stdio},
-    };
+    use std::os::unix::net::UnixStream;
 
-    const OUTPUT_LIMIT: usize = 4096;
-    const RESULT_LIMIT: usize = 32768;
-    const TICK: Duration = Duration::from_millis(20);
+    pub(super) const OUTPUT_LIMIT: usize = 4096;
+    pub(super) const TICK: Duration = Duration::from_millis(20);
 
     #[derive(Serialize, Deserialize)]
-    struct Request {
-        jid: i32,
-        command: Vec<String>,
-        env: Vec<String>,
-        workdir: String,
-        user: String,
-        timeout: Duration,
-    }
-
-    #[derive(Serialize, Deserialize)]
-    struct ProbeResult {
-        success: bool,
-        output: String,
+    pub(super) struct ProbeResult {
+        pub(super) success: bool,
+        pub(super) output: String,
     }
 
     impl ProbeResult {
-        fn failure(message: String) -> Self {
+        pub(super) fn failure(message: String) -> Self {
             Self {
                 success: false,
                 output: bounded_text(message.as_bytes()),
@@ -175,17 +179,16 @@ mod freebsd {
         }
     }
 
-    pub(in crate::runtime) struct Monitor {
-        spec: HealthSpec,
+    pub(super) struct Schedule {
+        pub(super) spec: HealthSpec,
         started: Instant,
-        next: Instant,
-        current: Option<(Instant, Probe)>,
+        pub(super) next: Instant,
         status: HealthStatus,
         failures: u32,
     }
 
-    impl Monitor {
-        pub(in crate::runtime) fn new(spec: HealthSpec) -> Self {
+    impl Schedule {
+        pub(super) fn new(spec: HealthSpec) -> Self {
             let started = Instant::now();
             let initial_delay = if spec.start_period.is_zero() {
                 spec.interval
@@ -196,72 +199,12 @@ mod freebsd {
                 spec,
                 started,
                 next: started + initial_delay,
-                current: None,
                 status: HealthStatus::Starting,
                 failures: 0,
             }
         }
 
-        pub(super) fn cancel(&mut self) {
-            self.current = None;
-        }
-
-        pub(in crate::runtime) fn tick(
-            &mut self,
-            instance: &Instance,
-            generation: u64,
-        ) -> Result<()> {
-            if let Some((began, probe)) = &mut self.current {
-                let began = *began;
-                let result = match probe.poll() {
-                    Ok(None) => return Ok(()),
-                    Ok(Some(result)) => result,
-                    Err(error) => ProbeResult::failure(format!("read health probe: {error:#}")),
-                };
-                self.current = None;
-                self.observe(instance, generation, began, result)?;
-                return Ok(());
-            }
-            if Instant::now() < self.next {
-                return Ok(());
-            }
-
-            let began = Instant::now();
-            let attempt = instance.with_resources(|record, _| {
-                if record.generation != generation || record.status != Status::Running {
-                    return Ok(None);
-                }
-                let launch = record
-                    .launch
-                    .as_ref()
-                    .context("missing health check launch")?;
-                let jid = host::jail_id(&record.jail_name(), &instance.rootfs, &record.token)?;
-                // Hold the action lock through the reaper's acknowledgment.
-                // A numeric JID must still refer to this jail at attachment.
-                Probe::start(Request {
-                    jid,
-                    command: self.spec.command.clone(),
-                    env: launch.env.clone(),
-                    workdir: launch.workdir.clone(),
-                    user: launch.user.clone(),
-                    timeout: self.spec.timeout,
-                })
-                .map(Some)
-            });
-            match attempt {
-                Ok(Some(probe)) => self.current = Some((began, probe)),
-                Ok(None) => (),
-                Err(error) => self.observe(
-                    instance,
-                    generation,
-                    began,
-                    ProbeResult::failure(format!("launch health probe: {error:#}")),
-                )?,
-            }
-            Ok(())
-        }
-
-        fn observe(
+        pub(super) fn observe(
             &mut self,
             instance: &Instance,
             generation: u64,
@@ -298,6 +241,133 @@ mod freebsd {
                 }
                 Ok(())
             })
+        }
+    }
+
+    pub(super) fn read_available(
+        pipe: &mut UnixStream,
+        captured: &mut Vec<u8>,
+        limit: usize,
+    ) -> Result<bool> {
+        let mut bytes = [0_u8; 4096];
+        // Bound each poll so a chatty probe cannot delay cancellation.
+        for _ in 0..16 {
+            match pipe.read(&mut bytes) {
+                Ok(0) => return Ok(true),
+                Ok(count) => {
+                    let retain = limit.saturating_sub(captured.len()).min(count);
+                    captured.extend_from_slice(&bytes[..retain]);
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(false)
+    }
+
+    pub(super) fn bounded_text(bytes: &[u8]) -> String {
+        let text = String::from_utf8_lossy(bytes);
+        text[..text.floor_char_boundary(OUTPUT_LIMIT.min(text.len()))].to_owned()
+    }
+}
+
+#[cfg(target_os = "freebsd")]
+mod freebsd {
+    use super::*;
+    use rustix::process::{WaitOptions, set_reaper_status, wait};
+    use schedule::{OUTPUT_LIMIT, ProbeResult, Schedule, TICK, bounded_text, read_available};
+    use std::{
+        io::{BufRead, BufReader},
+        os::{
+            fd::{FromRawFd, OwnedFd},
+            unix::{net::UnixStream, process::ExitStatusExt},
+        },
+        process::{Command, ExitStatus, Stdio},
+    };
+
+    const RESULT_LIMIT: usize = 32768;
+
+    #[derive(Serialize, Deserialize)]
+    struct Request {
+        jid: i32,
+        command: Vec<String>,
+        env: Vec<String>,
+        workdir: String,
+        user: String,
+        timeout: Duration,
+    }
+
+    pub(in crate::runtime) struct Monitor {
+        schedule: Schedule,
+        current: Option<(Instant, Probe)>,
+    }
+
+    impl Monitor {
+        pub(in crate::runtime) fn new(spec: HealthSpec) -> Self {
+            Self {
+                schedule: Schedule::new(spec),
+                current: None,
+            }
+        }
+
+        pub(super) fn cancel(&mut self) {
+            self.current = None;
+        }
+
+        pub(in crate::runtime) fn tick(
+            &mut self,
+            instance: &Instance,
+            generation: u64,
+        ) -> Result<()> {
+            if let Some((began, probe)) = &mut self.current {
+                let began = *began;
+                let result = match probe.poll() {
+                    Ok(None) => return Ok(()),
+                    Ok(Some(result)) => result,
+                    Err(error) => ProbeResult::failure(format!("read health probe: {error:#}")),
+                };
+                self.current = None;
+                self.schedule.observe(instance, generation, began, result)?;
+                return Ok(());
+            }
+            if Instant::now() < self.schedule.next {
+                return Ok(());
+            }
+
+            let began = Instant::now();
+            let attempt = instance.with_resources(|record, _| {
+                if record.generation != generation || record.status != Status::Running {
+                    return Ok(None);
+                }
+                let launch = record
+                    .launch
+                    .as_ref()
+                    .context("missing health check launch")?;
+                let jid = host::jail_id(&record.jail_name(), &instance.rootfs, &record.token)?;
+                // Hold the action lock through the reaper's acknowledgment.
+                // A numeric JID must still refer to this jail at attachment.
+                Probe::start(Request {
+                    jid,
+                    command: self.schedule.spec.command.clone(),
+                    env: launch.env.clone(),
+                    workdir: launch.workdir.clone(),
+                    user: launch.user.clone(),
+                    timeout: self.schedule.spec.timeout,
+                })
+                .map(Some)
+            });
+            match attempt {
+                Ok(Some(probe)) => self.current = Some((began, probe)),
+                Ok(None) => (),
+                Err(error) => self.schedule.observe(
+                    instance,
+                    generation,
+                    began,
+                    ProbeResult::failure(format!("launch health probe: {error:#}")),
+                )?,
+            }
+            Ok(())
         }
     }
 
@@ -526,29 +596,6 @@ mod freebsd {
         );
         Ok(())
     }
-
-    fn read_available(pipe: &mut UnixStream, captured: &mut Vec<u8>, limit: usize) -> Result<bool> {
-        let mut bytes = [0_u8; 4096];
-        // Bound each poll so a chatty probe cannot delay cancellation.
-        for _ in 0..16 {
-            match pipe.read(&mut bytes) {
-                Ok(0) => return Ok(true),
-                Ok(count) => {
-                    let retain = limit.saturating_sub(captured.len()).min(count);
-                    captured.extend_from_slice(&bytes[..retain]);
-                }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(false),
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error) => return Err(error.into()),
-            }
-        }
-        Ok(false)
-    }
-
-    fn bounded_text(bytes: &[u8]) -> String {
-        let text = String::from_utf8_lossy(bytes);
-        text[..text.floor_char_boundary(OUTPUT_LIMIT.min(text.len()))].to_owned()
-    }
 }
 
 #[cfg(test)]
@@ -567,6 +614,10 @@ mod tests {
         };
         spec.validate()?;
         assert_eq!(spec.wait_budget()?, Duration::from_millis(26_400));
+        assert_eq!(
+            spec.wait_budget_for(ImagePlatform::DarwinArm64)?,
+            Duration::from_millis(50_400)
+        );
         spec.start_period = Duration::ZERO;
         assert_eq!(spec.wait_budget()?, Duration::from_millis(15_400));
         spec.interval = Duration::from_millis(1);

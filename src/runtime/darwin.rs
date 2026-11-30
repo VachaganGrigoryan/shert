@@ -4,13 +4,16 @@ use std::{
         fd::{AsRawFd, FromRawFd},
         unix::{net::UnixStream, process::CommandExt},
     },
-    process::{Command, Stdio},
+    process::{Command, ExitStatus, Stdio},
 };
 
 mod guardian;
 mod relay;
 
+pub(super) use guardian::CleanupPending;
+
 const LAUNCH_ENV: &str = "SHERT_PRIVATE_DARWIN_LAUNCH_FD";
+const JOURNAL_ENV: &str = "SHERT_PRIVATE_DARWIN_JOURNAL";
 const PAYLOAD_ENV: &str = "SHERT_PRIVATE_DARWIN_PAYLOAD";
 const READY_ENV: &str = "SHERT_PRIVATE_DARWIN_READY_FD";
 const SANDBOX: &str = "/usr/bin/sandbox-exec";
@@ -44,7 +47,6 @@ struct Request {
     payload: Payload,
     rootfs: PathBuf,
     writable: PathBuf,
-    journal: PathBuf,
     volumes: Vec<(PathBuf, bool)>,
 }
 
@@ -63,7 +65,7 @@ pub(crate) fn restore_child_waiting() -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn doctor() -> Result<i32> {
+pub(super) fn check_launcher() -> Result<String> {
     ensure!(
         cfg!(target_arch = "aarch64"),
         "Darwin requires Apple Silicon"
@@ -85,8 +87,7 @@ pub(crate) fn doctor() -> Result<i32> {
         .status()
         .context("probe Darwin Seatbelt")?;
     ensure!(status.success(), "Darwin Seatbelt probe failed: {status}");
-    println!("PASS Darwin: native Apple Silicon Seatbelt launcher available");
-    Ok(0)
+    Ok("native Apple Silicon Seatbelt launcher available (developer preview)".into())
 }
 
 fn image_path(rootfs: &Path, requested: &Path) -> Result<PathBuf> {
@@ -139,15 +140,104 @@ pub(super) fn validate(spec: &lifecycle::PayloadSpec<'_>) -> Result<()> {
 pub(super) struct Guard {
     pub(super) child: Child,
     control: UnixStream,
+    journal: PathBuf,
+    pending: Vec<u8>,
+    sent: usize,
+    ready: bool,
     _relay: Option<relay::Relay>,
 }
 
 impl Guard {
+    pub(super) fn poll_ready(&mut self) -> Result<bool> {
+        if self.ready {
+            return Ok(true);
+        }
+        while self.sent < self.pending.len() {
+            match self.control.write(&self.pending[self.sent..]) {
+                Ok(0) => bail!("Darwin guardian closed launch channel"),
+                Ok(size) => self.sent += size,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error).context("submit Darwin launch request"),
+            }
+        }
+        let mut ready = [0];
+        loop {
+            match self.control.read(&mut ready) {
+                Ok(1) if ready == *b"R" => {
+                    self.control.set_nonblocking(false)?;
+                    self.pending = Vec::new();
+                    self.ready = true;
+                    return Ok(true);
+                }
+                Ok(_) => bail!("Darwin guardian did not acknowledge exec"),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error).context("read Darwin guardian readiness"),
+            }
+        }
+    }
+
+    pub(super) fn ensure_drained(&self) -> Result<()> {
+        if self.journal.try_exists()? {
+            return Err(CleanupPending(anyhow::anyhow!(
+                "Darwin guardian journal remains at {}",
+                self.journal.display()
+            ))
+            .into());
+        }
+        Ok(())
+    }
+
     pub(super) fn stop(&mut self) -> Result<()> {
         self.control
             .shutdown(std::net::Shutdown::Write)
             .context("close Darwin guardian control")
     }
+
+    pub(super) fn reap_for(&mut self, timeout: Duration) -> Result<ExitStatus> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(status) = self.child.try_wait()? {
+                return Ok(status);
+            }
+            ensure!(Instant::now() < deadline, "Darwin guardian cleanup pending");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    pub(super) fn signal(&mut self, signal: i32) -> Result<()> {
+        validate_signal(signal)?;
+        ensure!(self.ready, "Darwin workload is not ready for signals");
+        let mut reply = [0];
+        let acknowledged = self
+            .control
+            .write_all(&[signal as u8])
+            .and_then(|()| self.control.read_exact(&mut reply));
+        if let Err(error) = acknowledged {
+            // A late acknowledgement cannot be reused for a later command.
+            let _ = self.stop();
+            return Err(error).context("send signal to Darwin guardian");
+        }
+        ensure!(reply == *b"Y", "Darwin guardian did not deliver signal");
+        Ok(())
+    }
+}
+
+pub(super) fn validate_signal(signal: i32) -> Result<()> {
+    ensure!(
+        matches!(
+            signal,
+            libc::SIGTERM
+                | libc::SIGKILL
+                | libc::SIGINT
+                | libc::SIGHUP
+                | libc::SIGUSR1
+                | libc::SIGUSR2
+        ),
+        "Darwin supports TERM, KILL, INT, HUP, USR1 and USR2"
+    );
+    Ok(())
 }
 
 fn journals(directory: &Path) -> PathBuf {
@@ -196,6 +286,41 @@ pub(super) fn wait_drained(directory: &Path) -> Result<()> {
 }
 
 pub(super) fn spawn(
+    directory: &Path,
+    supplied_rootfs: &Path,
+    spec: &lifecycle::PayloadSpec<'_>,
+    stdio: [Stdio; 3],
+    kind: Kind,
+    port: Option<u16>,
+) -> Result<Guard> {
+    let mut launched = begin_spawn(directory, supplied_rootfs, spec, stdio, kind, port)?;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let ready = loop {
+        match launched.poll_ready() {
+            Ok(true) => return Ok(launched),
+            Ok(false) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
+            Ok(false) => break anyhow::anyhow!("Darwin guardian readiness deadline elapsed"),
+            Err(error) => break error,
+        }
+    };
+    let _ = launched.stop();
+    drop(launched.child.stdout.take());
+    let status = launched.reap_for(Duration::from_secs(8)).with_context(|| {
+        format!("Darwin process cleanup pending after launch failure: {ready:#}")
+    })?;
+    let mut diagnostics = Vec::new();
+    if launched.ensure_drained().is_ok()
+        && let Some(stderr) = launched.child.stderr.take()
+    {
+        stderr.take(32 * 1024).read_to_end(&mut diagnostics)?;
+    }
+    Err(ready).context(format!(
+        "launch Darwin payload ({status}): {}",
+        String::from_utf8_lossy(&diagnostics).trim()
+    ))
+}
+
+pub(super) fn begin_spawn(
     directory: &Path,
     supplied_rootfs: &Path,
     spec: &lifecycle::PayloadSpec<'_>,
@@ -278,8 +403,9 @@ pub(super) fn spawn(
         None => (None, None),
     };
     let (control, inherited) = UnixStream::pair()?;
-    control.set_read_timeout(Some(Duration::from_secs(15)))?;
-    control.set_write_timeout(Some(Duration::from_secs(15)))?;
+    control.set_read_timeout(Some(Duration::from_secs(1)))?;
+    control.set_write_timeout(Some(Duration::from_secs(1)))?;
+    control.set_nonblocking(true)?;
     let dir = journals(directory);
     match create_private(&dir) {
         Ok(()) => (),
@@ -297,7 +423,6 @@ pub(super) fn spawn(
         },
         rootfs,
         writable,
-        journal: marker.path().to_owned(),
         volumes,
     };
     let mut bytes = serde_json::to_vec(&request)?;
@@ -312,6 +437,7 @@ pub(super) fn spawn(
         .arg("__darwin-guardian")
         .env_clear()
         .env(LAUNCH_ENV, inherited.as_raw_fd().to_string())
+        .env(JOURNAL_ENV, marker.path())
         .stdin(stdin)
         .stdout(stdout)
         .stderr(stderr);
@@ -320,47 +446,26 @@ pub(super) fn spawn(
         inherit_fd(&mut helper, listener);
     }
     marker.as_file().sync_all()?;
-    let journal = marker.into_temp_path().keep()?;
     File::open(&dir)?.sync_all()?;
+    let journal = marker.into_temp_path().keep()?;
     let child = match helper.spawn() {
         Ok(child) => child,
         Err(error) => {
-            fs::remove_file(journal)?;
+            fs::remove_file(journal).map_err(|e| CleanupPending(e.into()))?;
             return Err(error).context("start Darwin guardian");
         }
     };
     drop(inherited);
     drop(listener);
-    let mut launched = Guard {
+    Ok(Guard {
         child,
         control,
+        journal,
+        pending: bytes,
+        sent: 0,
+        ready: false,
         _relay: relay,
-    };
-    let ready = (|| -> Result<()> {
-        launched.control.write_all(&bytes)?;
-        let mut ready = [0];
-        launched.control.read_exact(&mut ready)?;
-        ensure!(ready == *b"R", "Darwin guardian did not acknowledge exec");
-        Ok(())
-    })();
-    if let Err(error) = ready {
-        let _ = launched.stop();
-        drop(launched.child.stdout.take());
-        let status = launched.child.wait()?;
-        let mut diagnostics = Vec::new();
-        if ensure_drained(directory).is_ok()
-            && let Some(stderr) = launched.child.stderr.take()
-        {
-            stderr.take(32 * 1024).read_to_end(&mut diagnostics)?;
-        }
-        return Err(error).with_context(|| {
-            format!(
-                "launch Darwin payload ({status}): {}",
-                String::from_utf8_lossy(&diagnostics).trim()
-            )
-        });
-    }
-    Ok(launched)
+    })
 }
 
 fn inherit_fd(command: &mut Command, stream: &impl AsRawFd) {
@@ -442,15 +547,9 @@ pub(crate) fn guard() -> Result<i32> {
         !rustix::process::geteuid().is_root(),
         "Darwin guardian requires a regular user"
     );
-    use std::io::{BufRead, BufReader};
     let control = take_channel(LAUNCH_ENV)?;
-    let mut bytes = Vec::new();
-    BufReader::new((&control).take(96 * 1024 + 1)).read_until(b'\n', &mut bytes)?;
-    ensure!(bytes.ends_with(b"\n"), "invalid Darwin guardian request");
-    let request: Request = serde_json::from_slice(&bytes)?;
-    close_ambient_fds(control.as_raw_fd(), request.payload.listener)?;
-    let journal_dir = request
-        .journal
+    let journal = PathBuf::from(std::env::var_os(JOURNAL_ENV).context("missing guardian journal")?);
+    let journal_dir = journal
         .parent()
         .context("missing Darwin guardian journal directory")?;
     let directory = journal_dir
@@ -462,15 +561,28 @@ pub(crate) fn guard() -> Result<i32> {
             .is_some_and(|name| name == "darwin-guardians"),
         "invalid Darwin guardian journal directory"
     );
+    check_private(directory)?;
+    check_private(journal_dir)?;
+    let result = guard_request(control, directory);
+    if !matches!(&result, Err(error) if error.is::<CleanupPending>()) {
+        fs::remove_file(&journal)?;
+        File::open(journal_dir)?.sync_all()?;
+    }
+    result
+}
+
+fn guard_request(control: UnixStream, directory: &Path) -> Result<i32> {
+    use std::io::{BufRead, BufReader};
+    let mut bytes = Vec::new();
+    BufReader::new((&control).take(96 * 1024 + 1)).read_until(b'\n', &mut bytes)?;
+    ensure!(bytes.ends_with(b"\n"), "invalid Darwin guardian request");
+    let request: Request = serde_json::from_slice(&bytes)?;
+    close_ambient_fds(control.as_raw_fd(), request.payload.listener)?;
     ensure!(
         request.rootfs == directory.join("rootfs"),
         "invalid Darwin guardian image directory"
     );
-    check_private(directory)?;
-    check_private(journal_dir)?;
     if stop_path(directory).try_exists()? {
-        fs::remove_file(&request.journal)?;
-        File::open(journal_dir)?.sync_all()?;
         return Ok(137);
     }
     let stop = stop_path(directory);
@@ -523,9 +635,9 @@ pub(crate) fn guard() -> Result<i32> {
         let listener = unsafe { std::os::unix::net::UnixListener::from_raw_fd(fd) };
         protect_fd(fd, libc::FD_CLOEXEC)?;
         inherit_fd(&mut command, &listener);
-        return supervise_request(command, control, inherited, ack, Some(listener), &request);
+        return supervise_request(command, control, inherited, ack, Some(listener));
     }
-    supervise_request(command, control, inherited, ack, None, &request)
+    supervise_request(command, control, inherited, ack, None)
 }
 
 fn supervise_request(
@@ -534,12 +646,11 @@ fn supervise_request(
     inherited: UnixStream,
     mut ack: UnixStream,
     listener: Option<std::os::unix::net::UnixListener>,
-    request: &Request,
 ) -> Result<i32> {
     inherit_fd(&mut command, &inherited);
     let mut supervisor = control.try_clone()?;
     supervisor.set_write_timeout(Some(Duration::from_secs(1)))?;
-    let result = guardian::supervise(command, control, move || {
+    guardian::supervise(command, control, move || {
         drop(inherited);
         drop(listener);
         let mut marker = Vec::new();
@@ -547,18 +658,7 @@ fn supervise_request(
         ensure!(marker == b"S", "Darwin payload failed before exec");
         supervisor.write_all(b"R")?;
         Ok(())
-    });
-    if !matches!(&result, Err(error) if error.is::<guardian::CleanupPending>()) {
-        fs::remove_file(&request.journal)?;
-        File::open(
-            request
-                .journal
-                .parent()
-                .context("missing guardian journal directory")?,
-        )?
-        .sync_all()?;
-    }
-    result
+    })
 }
 
 pub(crate) fn payload() -> Result<i32> {

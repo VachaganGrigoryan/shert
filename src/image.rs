@@ -12,7 +12,8 @@ use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
 
 pub(crate) use archive::{load_for_platform, save_for_platform};
-pub use remote::{login, logout, manifest_create, manifest_inspect, manifest_push, pull, push};
+pub use remote::{login, logout, manifest_create, manifest_inspect, manifest_push};
+pub(crate) use remote::{pull, push};
 
 const MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
 const DOCKER_MANIFEST: &str = "application/vnd.docker.distribution.manifest.v2+json";

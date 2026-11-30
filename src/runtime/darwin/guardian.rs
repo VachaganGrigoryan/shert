@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, bail, ensure};
 use rustix::io::{FdFlags, fcntl_getfd, fcntl_setfd};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::os::unix::{
     net::UnixStream,
     process::{CommandExt, ExitStatusExt},
@@ -14,7 +14,7 @@ const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const STOP_GRACE: Duration = Duration::from_secs(1);
 
 #[derive(Debug)]
-pub(super) struct CleanupPending(anyhow::Error);
+pub(in crate::runtime) struct CleanupPending(pub(super) anyhow::Error);
 
 impl std::fmt::Display for CleanupPending {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -38,7 +38,10 @@ pub(super) fn supervise(
 ) -> Result<i32> {
     fcntl_setfd(&control, fcntl_getfd(&control)? | FdFlags::CLOEXEC)?;
     control.set_nonblocking(true)?;
-    ensure!(!stop_requested(&mut control)?, "workload launch cancelled");
+    ensure!(
+        matches!(directive(&mut control)?, Directive::Pending),
+        "workload launch cancelled"
+    );
 
     // SAFETY: This entry point is called in the trusted guardian process.
     // Give its workload group a separate session from the user's terminal.
@@ -76,16 +79,28 @@ fn wait_until_finished(child: &mut Child, control: &mut UnixStream, group: &Grou
         if child.try_wait()?.is_some() {
             return Ok(());
         }
-        if stop_requested(control)? {
-            group.signal(libc::SIGTERM)?;
-            let deadline = Instant::now() + STOP_GRACE;
-            while Instant::now() < deadline {
-                if child.try_wait()?.is_some() {
-                    return Ok(());
+        match directive(control)? {
+            Directive::Stop => {
+                group.signal(libc::SIGTERM)?;
+                let deadline = Instant::now() + STOP_GRACE;
+                while Instant::now() < deadline {
+                    if child.try_wait()?.is_some() {
+                        return Ok(());
+                    }
+                    thread::sleep(POLL);
                 }
-                thread::sleep(POLL);
+                return Ok(());
             }
-            return Ok(());
+            Directive::Signal(signal) => {
+                let delivered = super::validate_signal(signal).is_ok() && {
+                    // SAFETY: try_wait above proved this direct child had not
+                    // exited. If it exits before kill, its unreaped PID is
+                    // still reserved. Never signal the group's anchor here.
+                    unsafe { libc::kill(child.id() as libc::pid_t, signal) == 0 }
+                };
+                control.write_all(if delivered { b"Y" } else { b"N" })?;
+            }
+            Directive::Pending => {}
         }
         ensure!(
             !group.anchor_exited()?,
@@ -95,11 +110,21 @@ fn wait_until_finished(child: &mut Child, control: &mut UnixStream, group: &Grou
     }
 }
 
-fn stop_requested(control: &mut UnixStream) -> io::Result<bool> {
+enum Directive {
+    Pending,
+    Stop,
+    Signal(i32),
+}
+
+fn directive(control: &mut UnixStream) -> io::Result<Directive> {
     loop {
-        match control.read(&mut [0]) {
-            Ok(_) => return Ok(true),
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+        let mut byte = [0];
+        match control.read(&mut byte) {
+            Ok(0) => return Ok(Directive::Stop),
+            Ok(_) => return Ok(Directive::Signal(i32::from(byte[0]))),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                return Ok(Directive::Pending);
+            }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) => return Err(error),
         }

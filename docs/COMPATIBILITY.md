@@ -21,6 +21,19 @@ the supplied Unix listener descriptor for published traffic. The baseline
 FreeBSD rows below have their own validation. [Install](INSTALL-MACOS.md) ·
 [Native and FreeBSD gates](M5-VALIDATION.md)
 
+Current source builds also verify native registry push and pull, mixed-index
+Darwin selection, and a digest-pinned multi-stage build against a local
+registry. The signed App Sandbox trial left the stable launcher gate open.
+[macOS follow-up verification](M5-VALIDATION.md#macos-stability-follow-up)
+
+The M5.3 preview candidate verifies `restart`, non-TTY `attach`, and
+`kill` with `TERM`, `KILL`, `INT`, `HUP`, `USR1`, and `USR2`. On macOS,
+`attach` forwards input for containers created with `-i`, and Ctrl-C detaches
+the client. Native Compose supports foreground `up`, `ps`, `exec -T`, and
+prepared `start` and `stop`. Image and Compose health checks use exec-form
+native commands, and `service_healthy` waits for the dependency's current run.
+[M5.3 validation](M5-VALIDATION.md#m53-developer-lifecycle-and-compose)
+
 ## FreeBSD installation and host integration
 
 M4.1 passed the package, host integration, and regression gates on FreeBSD 15.1 `amd64` and `arm64`. Packaged builds use the adjacent `shert-frontend` and support discovery of the legacy `shert-dockerfile` helper. [M4.1 verification record](M4.1-VALIDATION.md#verification-record) · [M4.1 roadmap](ROADMAP.md#m41-freebsd-installation-and-host-integration)

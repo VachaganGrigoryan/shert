@@ -30,6 +30,8 @@ use freebsd::{ensure_safe_to_erase, launch, prepare, restore_dns};
 
 pub use health::{HealthSpec, HealthStatus, HealthView, health_probe};
 pub use launch::jail_launch;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub(crate) use lifecycle::await_darwin_generation;
 pub(crate) use lifecycle::prepare_run_for_platform;
 pub(crate) use lifecycle::project_container_views;
 pub use lifecycle::{
@@ -37,7 +39,7 @@ pub use lifecycle::{
     container_views, create, exec, kill, ps, restart, spawn_exec, start, stop_graceful, supervise,
     validate_launch, wait,
 };
-pub(crate) use lifecycle::{start_generation, stop_graceful_generation};
+pub(crate) use lifecycle::{exec_generation, start_generation, stop_graceful_generation};
 pub use managed::{
     NetworkInfo, network_create, network_create_with, network_info, network_infos, network_inspect,
     network_ls, network_rm, network_rm_owned, network_selection,
@@ -553,6 +555,19 @@ fn stop_with_generation(root: &Path, id: &str, generation: Option<u64>) -> Resul
     let id = lifecycle::resolve_id(root, id)?;
     let id = id.as_str();
     let directory = container_directory(root, id)?;
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        let deadline = Instant::now() + lifecycle::DARWIN_STOP_TIMEOUT;
+        let observed = container_record(&directory, id)?;
+        if observed.darwin {
+            return lifecycle::stop_darwin(
+                &directory,
+                id,
+                generation.unwrap_or(observed.generation),
+                deadline,
+            );
+        }
+    }
     let action = action_lock(&directory)?;
     let mut state = container_record(&directory, id)?;
     if generation.is_some_and(|expected| expected != state.generation) {
@@ -562,13 +577,6 @@ fn stop_with_generation(root: &Path, id: &str, generation: Option<u64>) -> Resul
         Status::Running | Status::Stopping => {
             state.status = Status::Stopping;
             state.save(&directory)?;
-            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-            if state.darwin {
-                darwin::request_stop(&directory)?;
-                drop(action);
-                lifecycle::await_owner_release_for(&directory, id, generation)?;
-                return darwin::ensure_drained(&directory);
-            }
             cleanup(&directory, &directory.join("rootfs"), &action, &mut state)?;
         }
         Status::Starting => bail!("container {id} is still starting"),

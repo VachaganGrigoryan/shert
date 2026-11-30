@@ -4,18 +4,46 @@ use std::{
     os::{
         fd::{AsRawFd, FromRawFd},
         unix::{
-            net::{UnixListener, UnixStream},
+            fs::{PermissionsExt, symlink},
+            net::{SocketAddr as UnixSocketAddr, UnixListener, UnixStream},
             process::{CommandExt, ExitStatusExt},
         },
     },
     process::{ChildStdout, Command, Stdio},
-    sync::mpsc::{self, SyncSender},
+    sync::mpsc::{self, SyncSender, TrySendError},
 };
 
 const CONTROL: &str = "control.sock";
 
 fn control_path(directory: &Path, darwin: bool) -> PathBuf {
     directory.join(if darwin { "ctl" } else { CONTROL })
+}
+
+fn open_control<T>(
+    directory: &Path,
+    darwin: bool,
+    open: impl FnOnce(&Path) -> io::Result<T>,
+) -> Result<T> {
+    let path = control_path(directory, darwin);
+    if !cfg!(target_os = "macos") || !darwin || UnixSocketAddr::from_pathname(&path).is_ok() {
+        return Ok(open(&path)?);
+    }
+    ensure!(
+        directory.is_absolute(),
+        "control directory must be absolute"
+    );
+    check_private(directory)?;
+    // The pathname passed to bind/connect is bounded, but the kernel
+    // resolves the symlink to the original private instance directory.
+    // Only the socket inode in that directory needs lifecycle cleanup.
+    let alias = tempfile::Builder::new()
+        .prefix("shert-ctl.")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in("/private/tmp")
+        .context("create private control socket alias directory")?;
+    let link = alias.path().join("instance");
+    symlink(directory, &link).context("link private container control directory")?;
+    Ok(open(&control_path(&link, true))?)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -128,10 +156,6 @@ pub(crate) fn prepare_run_for_platform(
     validate_launch(&launch)?;
     if platform == ImagePlatform::DarwinArm64 {
         ensure!(network == Network::None, "Darwin requires --network none");
-        ensure!(
-            launch.health.is_none(),
-            "Darwin does not support health checks"
-        );
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         darwin::validate(&launch.payload())?;
     }
@@ -579,8 +603,106 @@ pub fn restart(root: &Path, id: &str) -> Result<i32> {
         "cannot restart an auto-removing container"
     );
     require_launch(&state)?;
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if state.darwin {
+        stop_with_generation(root, &id, Some(state.generation))?;
+        let (instance, launch) = open_instance(root, &id, None)?;
+        let current = container_record(&instance.directory, &id)?;
+        ensure!(
+            current.generation == state.generation,
+            "container {id} restarted while waiting for its previous run"
+        );
+        darwin::ensure_drained(&instance.directory)?;
+        return start_prepared(instance, launch, false);
+    }
     stop(root, &id)?;
     start(root, &id, false)
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub(super) const DARWIN_STOP_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub(crate) fn await_darwin_generation(root: &Path, id: &str, generation: u64) -> Result<()> {
+    let directory = container_directory(root, id)?;
+    await_darwin_stop(
+        &directory,
+        id,
+        generation,
+        Instant::now() + DARWIN_STOP_TIMEOUT,
+    )
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn darwin_stop_lock(
+    directory: &Path,
+    id: &str,
+    generation: u64,
+    deadline: Instant,
+) -> Result<Option<File>> {
+    loop {
+        ensure!(
+            Instant::now() < deadline,
+            "Darwin process cleanup pending for container {id} generation {generation}"
+        );
+        let action = match open_lock(&directory.join(ACTION), false) {
+            Ok(action) => action,
+            Err(error) if is_missing(&error) && !directory.try_exists()? => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if let Some(lock) = try_lock(action)? {
+            return Ok(Some(lock));
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub(super) fn stop_darwin(
+    directory: &Path,
+    id: &str,
+    generation: u64,
+    deadline: Instant,
+) -> Result<()> {
+    let Some(action) = darwin_stop_lock(directory, id, generation, deadline)? else {
+        return Ok(());
+    };
+    let mut state = container_record(directory, id)?;
+    if state.generation != generation {
+        return Ok(());
+    }
+    match state.status {
+        Status::Starting => bail!("container {id} is still starting"),
+        Status::Running | Status::Stopping => {
+            state.status = Status::Stopping;
+            state.save(directory)?;
+            darwin::request_stop(directory)?;
+        }
+        _ => {}
+    }
+    drop(action);
+    await_darwin_stop(directory, id, generation, deadline)
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn await_darwin_stop(directory: &Path, id: &str, generation: u64, deadline: Instant) -> Result<()> {
+    loop {
+        {
+            let Some(_action) = darwin_stop_lock(directory, id, generation, deadline)? else {
+                return Ok(());
+            };
+            if container_record(directory, id)?.generation != generation {
+                return Ok(());
+            }
+            let owner = optional_owner(directory)?.context("container has no owner lock")?;
+            if let Some(_released) = try_lock(owner)?
+                && darwin::ensure_drained(directory).is_ok()
+            {
+                return Ok(());
+            }
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
 }
 
 pub(super) fn await_owner_release(directory: &Path, id: &str) -> Result<()> {
@@ -622,10 +744,22 @@ pub(super) fn await_owner_release_for(
 enum Request {
     Signal(i32),
     Wait,
+    Watch,
     Input(Vec<u8>),
     Resize { rows: u16, cols: u16 },
     Eof,
 }
+
+#[derive(Debug)]
+struct InputQueueFull;
+
+impl std::fmt::Display for InputQueueFull {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("container input queue is busy")
+    }
+}
+
+impl std::error::Error for InputQueueFull {}
 
 fn request(directory: &Path, request: Request, timeout: Option<Duration>) -> Result<String> {
     let darwin = directory
@@ -633,7 +767,7 @@ fn request(directory: &Path, request: Request, timeout: Option<Duration>) -> Res
         .and_then(|id| id.to_str())
         .and_then(|id| Record::read(directory, id).ok())
         .is_some_and(|state| state.darwin);
-    let stream = UnixStream::connect(control_path(directory, darwin))
+    let stream = open_control(directory, darwin, |path| UnixStream::connect(path))
         .context("connect to live container supervisor")?;
     request_on_stream(stream, request, timeout)
 }
@@ -649,8 +783,15 @@ fn request_on_stream(
     stream.shutdown(std::net::Shutdown::Write)?;
     let mut response = String::new();
     stream.take(4096).read_to_string(&mut response)?;
+    control_reply(&response)
+}
+
+fn control_reply(response: &str) -> Result<String> {
     if let Some(rest) = response.strip_prefix("ok ") {
         return Ok(rest.trim().into());
+    }
+    if response.trim_end() == "busy" {
+        return Err(InputQueueFull.into());
     }
     bail!("container supervisor: {}", response.trim())
 }
@@ -659,10 +800,20 @@ pub fn kill(root: &Path, id: &str, signal: i32) -> Result<()> {
     let id = resolve_id(root, id)?;
     ensure!((1..=31).contains(&signal), "unsupported signal {signal}");
     let directory = container_directory(root, &id)?;
+    let state = container_record(&directory, &id)?;
     ensure!(
-        container_record(&directory, &id)?.status == Status::Running,
+        state.status == Status::Running,
         "container {id} is not running"
     );
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if state.darwin {
+        darwin::validate_signal(signal)?;
+        ensure!(
+            signal_generation(&directory, &id, state.generation, signal)?,
+            "container {id} stopped or restarted before signal delivery"
+        );
+        return Ok(());
+    }
     request(
         &directory,
         Request::Signal(signal),
@@ -675,6 +826,40 @@ pub fn wait(root: &Path, id: &str) -> Result<i32> {
     let id = resolve_id(root, id)?;
     let directory = container_directory(root, &id)?;
     let record = container_record(&directory, &id)?;
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if record.darwin {
+        let generation = record.generation;
+        let status = if matches!(record.status, Status::Running | Status::Stopping) {
+            let result = (|| -> Result<i32> {
+                let socket = darwin_generation_connection(&directory, &id, generation, true)?;
+                let mut watch = DarwinWatch::start(socket)?;
+                loop {
+                    if let Some(status) = watch.poll()? {
+                        return Ok(status);
+                    }
+                    thread::sleep(Duration::from_millis(20));
+                }
+            })();
+            result.or_else(|error| {
+                container_record(&directory, &id)
+                    .ok()
+                    .filter(|record| record.generation == generation)
+                    .and_then(|record| record.exit_code)
+                    .ok_or(error)
+            })?
+        } else {
+            record
+                .exit_code
+                .with_context(|| format!("container {id} has no recorded exit status"))?
+        };
+        await_darwin_stop(
+            &directory,
+            &id,
+            generation,
+            Instant::now() + DARWIN_STOP_TIMEOUT,
+        )?;
+        return Ok(status);
+    }
     let status = if matches!(record.status, Status::Running | Status::Stopping) {
         match request(&directory, Request::Wait, None) {
             Ok(status) => status.parse()?,
@@ -714,7 +899,7 @@ fn signal_generation(directory: &Path, id: &str, generation: u64, signal: i32) -
         }
         // Connect while a new generation cannot replace the supervisor
         // socket, then let the old supervisor finish cleanup while we wait.
-        UnixStream::connect(control_path(directory, state.darwin))
+        open_control(directory, state.darwin, |path| UnixStream::connect(path))
             .context("connect to live container supervisor")?
     };
     request_on_stream(
@@ -733,6 +918,19 @@ fn stop_graceful_checked(
 ) -> Result<()> {
     let id = resolve_id(root, id)?;
     let directory = container_directory(root, &id)?;
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        let deadline = Instant::now() + DARWIN_STOP_TIMEOUT;
+        let observed = container_record(&directory, &id)?;
+        if observed.darwin {
+            return stop_darwin(
+                &directory,
+                &id,
+                expected.unwrap_or(observed.generation),
+                deadline,
+            );
+        }
+    }
     let initial = {
         let _action = action_lock(&directory)?;
         container_record(&directory, &id)?
@@ -1025,7 +1223,7 @@ pub(super) fn execute_instance(
     stopped_health?;
     if let Ok(code) = &exited {
         for mut waiter in waiters {
-            let _ = writeln!(waiter, "ok {code}");
+            let _ = writeln!(waiter.stream, "ok {code}");
         }
     }
     exited
@@ -1040,7 +1238,7 @@ fn execute_darwin(
 ) -> Result<i32> {
     darwin::validate(spec)?;
     let signals = host::Signals::install()?;
-    let (mut guard, control, stdout_file, stderr_file, recorder, generation) = {
+    let (mut guard, control, stdout_file, stderr_file, recorder, generation, health) = {
         let action = action_lock(&instance.directory)?;
         let mut state = Record::read(&instance.directory, &instance.id)?;
         ensure!(
@@ -1055,6 +1253,11 @@ fn execute_darwin(
         state.status = Status::Starting;
         state.exit_code = None;
         state.finished = None;
+        state.health = None;
+        let health = state
+            .launch
+            .as_ref()
+            .and_then(|launch| launch.health.clone());
         state.generation = state
             .generation
             .checked_add(1)
@@ -1074,10 +1277,8 @@ fn execute_darwin(
             .transpose()?;
         let stdin = if state.kind == Kind::Build || !spec.interactive {
             Stdio::null()
-        } else if detached {
-            Stdio::piped()
         } else {
-            Stdio::inherit()
+            Stdio::piped()
         };
         let guard = darwin::spawn(
             &instance.directory,
@@ -1092,6 +1293,7 @@ fn execute_darwin(
         )?;
         state.status = Status::Running;
         state.started = Some(streams::now());
+        state.health = health.as_ref().map(|_| HealthView::starting());
         state.save(&instance.directory)?;
         if let Some(root) = instance.store()
             && state.kind == Kind::Container
@@ -1106,9 +1308,13 @@ fn execute_darwin(
             stderr_file,
             recorder,
             state.generation,
+            health,
         )
     };
     let mut input = guard.child.stdin.take().map(Input::start);
+    if !detached && input.is_some() {
+        relay_darwin_input(instance.directory.clone(), instance.id.clone(), generation);
+    }
     let stdout = guard
         .child
         .stdout
@@ -1133,6 +1339,7 @@ fn execute_darwin(
     let stderr =
         thread::spawn(move || output(stderr, stderr_file, forward, true, recorder, generation));
     let mut waiters = Vec::new();
+    let mut monitor = health.map(health::DarwinMonitor::new);
     let exited = (|| -> Result<i32> {
         if detached {
             let mut stdout = io::stdout().lock();
@@ -1147,15 +1354,27 @@ fn execute_darwin(
                     .unwrap_or(125));
             }
             if signals.pending() {
+                let _action = action_lock(&instance.directory)?;
+                let mut state = container_record(&instance.directory, &instance.id)?;
+                if state.status == Status::Running {
+                    state.status = Status::Stopping;
+                    state.health = None;
+                    state.save(&instance.directory)?;
+                }
                 darwin::request_stop(&instance.directory)?;
             }
             if let Some(control) = &control {
                 control.service(
-                    |_| darwin::request_stop(&instance.directory),
+                    |signal| guard.signal(signal),
                     &mut input,
                     None,
                     &mut waiters,
                 )?;
+            }
+            if !signals.pending()
+                && let Some(monitor) = &mut monitor
+            {
+                monitor.tick(instance, generation)?;
             }
             thread::sleep(Duration::from_millis(20));
         }
@@ -1165,14 +1384,18 @@ fn execute_darwin(
         let _action = action_lock(&instance.directory)?;
         let mut state = Record::read(&instance.directory, &instance.id)?;
         state.status = Status::Stopping;
+        state.health = None;
         state.save(&instance.directory)?;
         darwin::request_stop(&instance.directory)?;
     }
+    if let Some(monitor) = &mut monitor {
+        monitor.cancel();
+    }
     if exited.is_err() {
         let _ = guard.stop();
-        let _ = guard.child.wait();
     }
     darwin::wait_drained(&instance.directory)?;
+    guard.reap_for(Duration::from_secs(1))?;
     instance.with_resources(|state, _| {
         if state.kind == Kind::Build && exited.is_ok() {
             state.status = Status::Created;
@@ -1188,7 +1411,7 @@ fn execute_darwin(
         .map_err(|_| anyhow::anyhow!("stderr relay panicked"))??;
     if let Ok(status) = &exited {
         for mut waiter in waiters {
-            let _ = writeln!(waiter, "ok {status}");
+            let _ = writeln!(waiter.stream, "ok {status}");
         }
     }
     exited
@@ -1222,6 +1445,23 @@ struct Controller {
     path: PathBuf,
 }
 
+struct Waiter {
+    stream: UnixStream,
+    watch: bool,
+}
+
+impl Waiter {
+    fn connected(&mut self) -> bool {
+        // Only Watch clients keep their write side open. EOF on a legacy
+        // Wait request is its normal write half-close.
+        !self.watch
+            || matches!(
+                self.stream.read(&mut [0]),
+                Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted)
+            )
+    }
+}
+
 impl Controller {
     fn new(directory: &Path, darwin: bool) -> Result<Self> {
         let path = control_path(directory, darwin);
@@ -1230,9 +1470,11 @@ impl Controller {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
-        let listener = UnixListener::bind(&path).context("bind container control socket")?;
-        listener.set_nonblocking(true)?;
-        Ok(Self { listener, path })
+        let listener = open_control(directory, darwin, |path| UnixListener::bind(path))
+            .context("bind container control socket")?;
+        let controller = Self { listener, path };
+        controller.listener.set_nonblocking(true)?;
+        Ok(controller)
     }
 
     fn service(
@@ -1240,9 +1482,10 @@ impl Controller {
         mut signal_child: impl FnMut(i32) -> Result<()>,
         input: &mut Option<Input>,
         terminal: Option<&mut File>,
-        waiters: &mut Vec<UnixStream>,
+        waiters: &mut Vec<Waiter>,
     ) -> Result<()> {
         let mut terminal = terminal;
+        waiters.retain_mut(Waiter::connected);
         // Limit requests per tick so an input or attach client cannot delay
         // exit detection or actions from another client indefinitely.
         for _ in 0..16 {
@@ -1251,23 +1494,48 @@ impl Controller {
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
                 Err(error) => return Err(error.into()),
             };
+            // Darwin accepts with the listener's nonblocking flag. Use a
+            // blocking stream with deadlines while reading each request.
+            #[cfg(target_os = "macos")]
+            client.set_nonblocking(false)?;
             client.set_read_timeout(Some(Duration::from_millis(100)))?;
             client.set_write_timeout(Some(Duration::from_millis(100)))?;
-            let reply = match serde_json::from_reader((&mut client).take(64 * 1024)) {
+            let mut frame = Vec::new();
+            let request = BufReader::new((&mut client).take(64 * 1024))
+                .read_until(b'\n', &mut frame)
+                .context("read container control request")
+                .and_then(|_| Ok(serde_json::from_slice::<Request>(&frame)?));
+            let reply = match request {
                 Ok(Request::Wait) if waiters.len() < 256 => {
-                    waiters.push(client);
+                    waiters.push(Waiter {
+                        stream: client,
+                        watch: false,
+                    });
                     continue;
                 }
-                Ok(Request::Wait) => Err(anyhow::anyhow!("too many active waiters")),
+                Ok(Request::Watch) if waiters.len() < 256 => {
+                    if client.write_all(b"W").is_ok() && client.set_nonblocking(true).is_ok() {
+                        waiters.push(Waiter {
+                            stream: client,
+                            watch: true,
+                        });
+                    }
+                    continue;
+                }
+                Ok(Request::Wait | Request::Watch) => {
+                    Err(anyhow::anyhow!("too many active waiters"))
+                }
                 Ok(Request::Signal(signal)) if (1..=31).contains(&signal) => signal_child(signal),
                 Ok(Request::Input(bytes)) => input
                     .as_ref()
                     .context("container stdin is closed")
                     .and_then(|input| {
-                        input
-                            .sender
-                            .try_send(bytes)
-                            .context("container input queue is busy")
+                        input.sender.try_send(bytes).map_err(|error| match error {
+                            TrySendError::Full(_) => InputQueueFull.into(),
+                            TrySendError::Disconnected(_) => {
+                                anyhow::anyhow!("container stdin is closed")
+                            }
+                        })
                     }),
                 Ok(Request::Resize { rows, cols }) => terminal
                     .as_deref_mut()
@@ -1278,10 +1546,11 @@ impl Controller {
                     Ok(())
                 }
                 Ok(_) => Err(anyhow::anyhow!("invalid request")),
-                Err(error) => Err(error.into()),
+                Err(error) => Err(error),
             };
             let _ = match reply {
                 Ok(()) => writeln!(client, "ok "),
+                Err(error) if error.is::<InputQueueFull>() => writeln!(client, "busy"),
                 Err(error) => writeln!(client, "{error:#}"),
             };
         }
@@ -1424,7 +1693,182 @@ pub fn attach(root: &Path, id: &str) -> Result<i32> {
         matches!(state.status, Status::Running | Status::Stopping),
         "container {id} is not running"
     );
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if state.darwin {
+        return attach_darwin(root, &directory, &id, state.generation, launch.interactive);
+    }
     follow(&directory, &id, launch, open_logs(&directory)?, None)
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn darwin_generation_connection(
+    directory: &Path,
+    id: &str,
+    generation: u64,
+    stopping: bool,
+) -> Result<UnixStream> {
+    let _action = action_lock(directory)?;
+    let state = container_record(directory, id)?;
+    ensure!(
+        state.generation == generation
+            && (state.status == Status::Running || stopping && state.status == Status::Stopping),
+        "container {id} generation {generation} is no longer running"
+    );
+    open_control(directory, true, |path| UnixStream::connect(path))
+        .context("connect to selected Darwin container supervisor")
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+struct DarwinWatch {
+    socket: UnixStream,
+    reply: Vec<u8>,
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+impl DarwinWatch {
+    fn start(mut socket: UnixStream) -> Result<Self> {
+        socket.set_write_timeout(Some(Duration::from_secs(2)))?;
+        socket.set_read_timeout(Some(Duration::from_secs(2)))?;
+        serde_json::to_writer(&mut socket, &Request::Watch)?;
+        socket.write_all(b"\n")?;
+        let mut ack = [0];
+        socket
+            .read_exact(&mut ack)
+            .context("watch selected Darwin container supervisor")?;
+        ensure!(
+            ack == *b"W",
+            "Darwin container supervisor rejected the watch"
+        );
+        socket.set_nonblocking(true)?;
+        Ok(Self {
+            socket,
+            reply: Vec::new(),
+        })
+    }
+
+    fn poll(&mut self) -> Result<Option<i32>> {
+        let mut bytes = [0; 64];
+        match self.socket.read(&mut bytes) {
+            Ok(0) => bail!("selected Darwin container supervisor disconnected"),
+            Ok(count) => self.reply.extend_from_slice(&bytes[..count]),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                ) =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(error.into()),
+        }
+        ensure!(self.reply.len() <= 64, "invalid Darwin watch response");
+        if self.reply.ends_with(b"\n") {
+            Ok(Some(
+                control_reply(std::str::from_utf8(&self.reply)?)?.parse()?,
+            ))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn attach_darwin(
+    root: &Path,
+    directory: &Path,
+    id: &str,
+    generation: u64,
+    interactive: bool,
+) -> Result<i32> {
+    let signals = host::Signals::install()?;
+    let socket = darwin_generation_connection(directory, id, generation, true)?;
+    let mut watch = DarwinWatch::start(socket)?;
+    let mut logs = streams::log_reader(
+        root,
+        id,
+        streams::LogMode::AttachGeneration {
+            generation,
+            history: true,
+        },
+    )?;
+    if interactive {
+        relay_darwin_input(directory.to_owned(), id.to_owned(), generation);
+    }
+
+    let mut completion = None;
+    loop {
+        if signals.pending() {
+            return Ok(130);
+        }
+        if completion.is_none() {
+            completion = watch.poll().transpose();
+        }
+        match logs.poll()? {
+            streams::LogPoll::Chunk(chunk) => {
+                if chunk.stderr {
+                    let mut output = io::stderr().lock();
+                    output.write_all(&chunk.data)?;
+                    output.flush()?;
+                } else {
+                    let mut output = io::stdout().lock();
+                    output.write_all(&chunk.data)?;
+                    output.flush()?;
+                }
+            }
+            streams::LogPoll::Pending | streams::LogPoll::End => {
+                if let Some(status) = completion {
+                    await_darwin_stop(
+                        directory,
+                        id,
+                        generation,
+                        Instant::now() + DARWIN_STOP_TIMEOUT,
+                    )?;
+                    return status.or_else(|error| {
+                        let state = container_record(directory, id)?;
+                        (state.generation == generation)
+                            .then_some(state.exit_code)
+                            .flatten()
+                            .ok_or(error)
+                    });
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn relay_darwin_input(directory: PathBuf, id: String, generation: u64) {
+    thread::spawn(move || {
+        let mut input = io::stdin().lock();
+        let mut bytes = [0; 1024];
+        loop {
+            let count = match input.read(&mut bytes) {
+                Ok(count) => count,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => return,
+            };
+            loop {
+                let request = if count == 0 {
+                    Request::Eof
+                } else {
+                    Request::Input(bytes[..count].to_vec())
+                };
+                match darwin_generation_connection(&directory, &id, generation, false).and_then(
+                    |stream| request_on_stream(stream, request, Some(Duration::from_secs(2))),
+                ) {
+                    Ok(_) => break,
+                    Err(error) if error.is::<InputQueueFull>() => {
+                        thread::sleep(Duration::from_millis(20))
+                    }
+                    Err(_) => return,
+                }
+            }
+            if count == 0 {
+                return;
+            }
+        }
+    });
 }
 
 fn follow(
@@ -1614,6 +2058,28 @@ pub fn exec(
     interactive: bool,
     tty: bool,
 ) -> Result<i32> {
+    exec_checked(root, id, command, interactive, tty, None)
+}
+
+pub(crate) fn exec_generation(
+    root: &Path,
+    id: &str,
+    command: &[String],
+    interactive: bool,
+    tty: bool,
+    generation: u64,
+) -> Result<i32> {
+    exec_checked(root, id, command, interactive, tty, Some(generation))
+}
+
+fn exec_checked(
+    root: &Path,
+    id: &str,
+    command: &[String],
+    interactive: bool,
+    tty: bool,
+    expected: Option<u64>,
+) -> Result<i32> {
     let id = resolve_id(root, id)?;
     let directory = container_directory(root, &id)?;
     let mut child;
@@ -1625,9 +2091,18 @@ pub fn exec(
             state.status == Status::Running,
             "container {id} is not running"
         );
+        ensure!(
+            expected.is_none_or(|generation| state.generation == generation),
+            "container {id} restarted before exec"
+        );
         let launch = require_launch(&state)?;
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         if state.darwin {
+            let owner = optional_owner(&directory)?.context("container has no owner lock")?;
+            ensure!(
+                try_lock(owner)?.is_none(),
+                "container {id} has no live supervisor"
+            );
             let spec = PayloadSpec {
                 command,
                 env: &launch.env,
@@ -1639,24 +2114,22 @@ pub fn exec(
             };
             validate_payload(&spec)?;
             let stdin = if interactive {
-                Stdio::inherit()
+                Stdio::piped()
             } else {
                 Stdio::null()
             };
-            let mut guard = darwin::spawn(
+            let socket = open_control(&directory, true, |path| UnixStream::connect(path))
+                .context("connect exec to selected Darwin container supervisor")?;
+            let guard = darwin::begin_spawn(
                 &directory,
                 &directory.join("rootfs"),
                 &spec,
-                [stdin, Stdio::inherit(), Stdio::inherit()],
+                [stdin, Stdio::piped(), Stdio::piped()],
                 Kind::Container,
                 None,
             )?;
             drop(_action);
-            let status = guard.child.wait()?;
-            return Ok(status
-                .code()
-                .or_else(|| status.signal().map(|n| 128 + n))
-                .unwrap_or(125));
+            return exec_darwin(guard, socket, &directory, &id, state.generation);
         }
         let jid = host::jail_id(&state.jail_name(), &directory.join("rootfs"), &state.token)?;
         let stdio = if tty {
@@ -1718,6 +2191,98 @@ pub fn exec(
         .code()
         .or_else(|| status.signal().map(|signal| 128 + signal))
         .unwrap_or(125))
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn exec_darwin(
+    mut guard: darwin::Guard,
+    socket: UnixStream,
+    directory: &Path,
+    id: &str,
+    generation: u64,
+) -> Result<i32> {
+    // Keep host redirections outside the sandbox. Some runtimes inspect
+    // their standard descriptors before executing any application code.
+    if let Some(mut stdin) = guard.child.stdin.take() {
+        thread::spawn(move || {
+            let _ = io::copy(&mut io::stdin().lock(), &mut stdin);
+        });
+    }
+    let mut stdout = guard
+        .child
+        .stdout
+        .take()
+        .context("missing Darwin exec stdout")?;
+    let mut stderr = guard
+        .child
+        .stderr
+        .take()
+        .context("missing Darwin exec stderr")?;
+    let stdout = thread::spawn(move || {
+        let mut sink = io::stdout().lock();
+        io::copy(&mut stdout, &mut sink)?;
+        sink.flush()
+    });
+    let stderr = thread::spawn(move || {
+        let mut sink = io::stderr().lock();
+        io::copy(&mut stderr, &mut sink)?;
+        sink.flush()
+    });
+    let ready_deadline = Instant::now() + Duration::from_secs(15);
+    let ensure_generation = || -> Result<()> {
+        let record = container_record(directory, id)?;
+        ensure!(
+            record.generation == generation && record.status == Status::Running,
+            "container {id} generation {generation} stopped during exec"
+        );
+        Ok(())
+    };
+    let result = (|| -> Result<i32> {
+        let mut watch = DarwinWatch::start(socket)?;
+        loop {
+            ensure_generation()?;
+            ensure!(
+                watch
+                    .poll()
+                    .with_context(|| {
+                        format!("container {id} generation {generation} stopped during exec")
+                    })?
+                    .is_none(),
+                "container {id} generation {generation} stopped during exec"
+            );
+            if guard.poll_ready()? {
+                if let Some(status) = guard.child.try_wait()? {
+                    guard.ensure_drained()?;
+                    ensure_generation()?;
+                    return Ok(status
+                        .code()
+                        .or_else(|| status.signal().map(|signal| 128 + signal))
+                        .unwrap_or(125));
+                }
+            } else {
+                ensure!(
+                    Instant::now() < ready_deadline,
+                    "Darwin exec readiness deadline elapsed"
+                );
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    })();
+    if let Err(error) = &result {
+        let _ = guard.stop();
+        guard
+            .reap_for(DARWIN_STOP_TIMEOUT)
+            .and_then(|_| guard.ensure_drained())
+            .with_context(|| format!("could not drain exec after {error:#}"))?;
+    }
+    let status = result?;
+    stdout
+        .join()
+        .map_err(|_| anyhow::anyhow!("Darwin exec stdout relay panicked"))??;
+    stderr
+        .join()
+        .map_err(|_| anyhow::anyhow!("Darwin exec stderr relay panicked"))??;
+    Ok(status)
 }
 
 #[cfg(test)]

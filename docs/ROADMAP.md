@@ -4,7 +4,7 @@
 
 M1–M4 passed on FreeBSD 15.1 `amd64` and `arm64`. Each guest ran all four gates with the same release binary pair. The commands, exit statuses, and binary digests are in `artifacts/m4/freebsd-{arm64,amd64}/final-gates.log`. [M4 verification record](M4-VALIDATION.md#verification-record)
 
-M4.2 passed the FreeBSD native build, Compose, and reboot gates on both architectures. M5 native macOS is next. [M4.2 verification record](M4.2-VALIDATION.md#verification-record) · [Compatibility matrix](COMPATIBILITY.md) · [Build workflows](../README.md)
+M4.2 passed the FreeBSD native build, Compose, and reboot gates on both architectures. M5 shipped an Apple Silicon developer preview. The follow-up milestones cover a stable native macOS release for local development. [M4.2 verification record](M4.2-VALIDATION.md#verification-record) · [Compatibility matrix](COMPATIBILITY.md) · [Build workflows](../README.md)
 
 FreeBSD 15.1 on `amd64` and `arm64` is the initial validation target. FreeBSD provides jails, VNET networking, and official OCI images for both architectures. Podman, Buildah, and `ocijail` provide reference implementations for comparison with Shert. [FreeBSD Handbook](https://docs.freebsd.org/en/books/handbook/containers/) · [OCI FreeBSD runtime configuration](https://github.com/opencontainers/runtime-spec/blob/v1.3.0/config-freebsd.md)
 
@@ -70,6 +70,51 @@ runs as the invoking user. [Installation](INSTALL-MACOS.md) · [Validation](M5-V
    and detached-child attempts before publishing the preview.
 3. Build a native `Shertfile` with exec-form `RUN`, persist named-volume data,
    and run a local Compose service through the Shert loopback relay.
+
+### Apple Silicon stability milestones
+
+The stable target is developer-controlled `darwin/arm64` projects running
+under the invoking user on macOS. Use Space and a separate two-service
+fixture as the release workloads.
+
+- **M5.1 Reproducible Space and host readiness.** Prepare verified native
+  Node and frozen Bun dependencies from a clean checkout. Build and run
+  Space in an isolated store with an inherited listener. Check HTTP, logs
+  and teardown. Make `doctor` report the launcher, paired frontend and store
+  readiness. The local candidate passed those checks and live `wait` from
+  a long store path. [macOS follow-up verification](M5-VALIDATION.md#macos-stability-follow-up)
+- **M5.2 Launcher and process ownership.** Gate a supported launcher on
+  executable and file access, cross-instance boundaries, default network
+  denial and complete cleanup of supported children. On macOS 27.2.1,
+  distinct App Sandbox identities isolated files, but staged Mach-O execution
+  was denied and descendants could leave the group `launchd` cleans up.
+  M5.2 remains open until a supported launcher proves execution, ownership and
+  recovery.
+  [Launcher trials](M5-VALIDATION.md#supported-launcher-feasibility)
+- **M5.3 Developer lifecycle and Compose.** Verified on the Apple Silicon
+  developer preview with macOS 27.2.1. The packaged build passed restart,
+  non-TTY attach, authorized signals, foreground Compose, `ps`, `exec -T`,
+  prepared start and stop, and health-gated startup. The same build ran Space
+  through its HTTP, exec, saved lifecycle, and teardown checks.
+  [M5.3 validation](M5-VALIDATION.md#m53-developer-lifecycle-and-compose)
+- **M5.4 Networking.** Verify loopback remapping and multiple listeners for
+  `run`, `create` and Compose. Add project-scoped Unix endpoints and an
+  opt-in HTTPS broker. Verify port release, project ownership and Space's
+  upstream and offline paths.
+- **M5.5 Darwin images and builds.** Carry the native platform through
+  registry authentication, manifest selection, push/pull and build bases.
+  The local registry gate passed mixed-platform selection, push and a
+  digest-pinned multi-stage build. Release a reference image after the
+  stable gate clears. [Registry validation](M5-VALIDATION.md#macos-stability-follow-up)
+- **M5.6 Stable distribution.** Verify the signed engine, frontend and
+  launcher together on physical Macs. Check a clean installation, migration
+  from the preview, rollback, and data retention. Distribute the verified
+  artifacts through the Homebrew tap and GitHub releases.
+
+Evaluate interactive terminals, `posix_spawn`, job control, scoped host
+bind mounts, resource controls, ordinary TCP sockets, DNS, UDP and stock
+Docker clients through their own native gates. Support for untrusted images
+requires a separate containment and termination contract.
 
 ## M6 Native Linux
 

@@ -181,15 +181,6 @@ impl Options {
     }
 
     pub(crate) fn execute_for_platform(self, root: &Path, platform: ImagePlatform) -> Result<i32> {
-        if platform == ImagePlatform::DarwinArm64 {
-            ensure!(
-                matches!(
-                    self.action,
-                    Action::Up { detach: true, .. } | Action::Logs { .. } | Action::Down { .. }
-                ),
-                "Darwin Compose supports up -d, logs, and down"
-            );
-        }
         match self.action {
             Action::Up { build, detach } => {
                 let response = self.load("json", true)?;
@@ -214,9 +205,9 @@ impl Options {
                 );
                 runtime::recover_project(root, name)?;
                 if matches!(self.action, Action::Start) {
-                    state.start(root, name)?;
+                    state.start(root, name, platform)?;
                 } else {
-                    state.stop(root, name)?;
+                    state.stop(root, name, platform)?;
                 }
             }
             Action::Logs {
@@ -239,6 +230,10 @@ impl Options {
                     && interactive
                     && io::stdout().is_terminal()
                     && io::stdin().is_terminal();
+                ensure!(
+                    platform != ImagePlatform::DarwinArm64 || !tty,
+                    "Darwin Compose exec requires -T when using a terminal"
+                );
                 return State::exec(
                     root,
                     &self.project_name()?,
@@ -543,20 +538,22 @@ impl Project {
                 if !error.is::<image::MissingImage>() {
                     return Err(error);
                 }
-                ensure!(
-                    platform != ImagePlatform::DarwinArm64,
-                    "Compose service {name}: {error}; load or build the Darwin image locally"
-                );
-                image::pull(root, reference)
+                if platform == ImagePlatform::DarwinArm64
+                    && reference
+                        .parse::<oci_client::Reference>()?
+                        .digest()
+                        .is_none()
+                {
+                    return Err(error).context(format!(
+                        "Compose service {name}: pull or build the Darwin image locally, or pin it by digest"
+                    ));
+                }
+                image::pull(root, reference, platform)
                     .with_context(|| format!("pull Compose service {name}"))?;
             }
             let (mut launch, image) = container::resolve_for_platform(root, spec.options, platform)
                 .with_context(|| format!("resolve Compose service {name}"))?;
             if platform == ImagePlatform::DarwinArm64 {
-                ensure!(
-                    launch.health.is_none(),
-                    "service {name}: Darwin does not support health checks"
-                );
                 launch.metadata.darwin_publish = spec.darwin_publish;
             }
             runtime::validate_launch(&launch).with_context(|| format!("service {name}"))?;
@@ -640,20 +637,35 @@ impl Project {
                 }
             };
             if !detach {
-                sessions.push(Session::open(
-                    root,
-                    name,
-                    &id,
-                    runtime::LogMode::Attach { history: false },
-                )?);
+                let mode = runtime::LogMode::Attach { history: false };
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                let mode = match (platform, generation) {
+                    (ImagePlatform::DarwinArm64, Some(generation)) => {
+                        runtime::LogMode::AttachGeneration {
+                            generation,
+                            history: false,
+                        }
+                    }
+                    _ => mode,
+                };
+                sessions.push(Session::open(root, name, &id, mode)?);
             }
             containers.insert(name.clone(), (id, generation));
         }
-        let generations = state.start_services(root, &containers)?;
+        let darwin_foreground = platform == ImagePlatform::DarwinArm64 && !detach;
+        let Some(generations) = state.start_services(
+            root,
+            &containers,
+            platform,
+            darwin_foreground.then_some(sessions.as_mut_slice()),
+        )?
+        else {
+            return Ok(());
+        };
         drop(lock);
         if !detach {
             let result = stream(&mut sessions, true);
-            if INTERRUPTED.load(Ordering::Relaxed) {
+            if INTERRUPTED.load(Ordering::Relaxed) || (darwin_foreground && result.is_err()) {
                 let _lock = ProjectLock::new(root, owner)?;
                 let mut stop_result = Ok(());
                 for name in order.iter().rev() {
@@ -666,9 +678,18 @@ impl Project {
                     }
                 }
                 stop_result?;
-                stream(&mut sessions, false)?;
+                if result.is_ok() {
+                    stream(&mut sessions, false)?;
+                }
             }
             result?;
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            if darwin_foreground {
+                for (name, generation) in generations {
+                    runtime::await_darwin_generation(root, &containers[&name].0, generation)
+                        .with_context(|| format!("verify Compose service {name} teardown"))?;
+                }
+            }
         }
         Ok(())
     }
@@ -852,10 +873,6 @@ impl Project {
                     "service {name} requires inactive or missing service {key}"
                 );
                 if dependency.condition == "service_healthy" {
-                    ensure!(
-                        !darwin,
-                        "service {name}: Darwin Compose does not support service_healthy dependencies"
-                    );
                     healthy_dependencies.push(key.clone());
                 }
                 dependencies.push(key);
@@ -878,10 +895,6 @@ impl Project {
                 );
             }
             let healthcheck = self.healthchecks.remove(name);
-            ensure!(
-                !darwin || healthcheck.is_none(),
-                "service {name}: Darwin Compose does not support health checks"
-            );
             ensure!(
                 !darwin || service.user.as_deref().is_none_or(str::is_empty),
                 "service {name}: Darwin Compose does not support user overrides"
@@ -1058,16 +1071,41 @@ fn validate_health_edges(
     Ok(())
 }
 
-fn wait_healthy(root: &Path, id: &str, generation: u64) -> Result<()> {
+#[derive(Debug)]
+struct StartupInterrupted;
+
+impl std::fmt::Display for StartupInterrupted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Compose startup interrupted")
+    }
+}
+
+impl std::error::Error for StartupInterrupted {}
+
+fn poll_startup(sessions: &mut Option<&mut [Session]>) -> Result<()> {
+    ensure!(!INTERRUPTED.load(Ordering::Relaxed), StartupInterrupted);
+    if let Some(sessions) = sessions {
+        stream_once(sessions)?;
+    }
+    Ok(())
+}
+
+fn wait_healthy(
+    root: &Path,
+    id: &str,
+    generation: u64,
+    platform: ImagePlatform,
+    sessions: &mut Option<&mut [Session]>,
+) -> Result<()> {
     let view = runtime::container_view(root, id)?;
     let budget = view
         .launch
         .health
         .context("dependency has no enabled health check")?
-        .wait_budget()?;
+        .wait_budget_for(platform)?;
     let started = Instant::now();
     loop {
-        ensure!(!INTERRUPTED.load(Ordering::Relaxed), "startup interrupted");
+        poll_startup(sessions)?;
         let view = runtime::container_view(root, id)?;
         ensure!(
             view.generation == generation,
@@ -1168,7 +1206,7 @@ impl State {
         Ok(services)
     }
 
-    fn start(&self, root: &Path, name: &str) -> Result<()> {
+    fn start(&self, root: &Path, name: &str, platform: ImagePlatform) -> Result<()> {
         let _signals = Signals::install()?;
         let services = self.ordered_services(root, name)?;
         let recorded = self.order.iter().collect::<BTreeSet<_>>();
@@ -1210,7 +1248,7 @@ impl State {
                 )
             })
             .collect();
-        self.start_services(root, &containers)?;
+        self.start_services(root, &containers, platform, None)?;
         Ok(())
     }
 
@@ -1218,21 +1256,21 @@ impl State {
         &self,
         root: &Path,
         containers: &BTreeMap<String, (String, Option<u64>)>,
-    ) -> Result<BTreeMap<String, u64>> {
+        platform: ImagePlatform,
+        mut sessions: Option<&mut [Session]>,
+    ) -> Result<Option<BTreeMap<String, u64>>> {
         let mut started = Vec::new();
         let mut generations = BTreeMap::new();
-        let result = (|| {
+        let result: Result<_> = (|| {
             for name in &self.order {
-                ensure!(
-                    !INTERRUPTED.load(Ordering::Relaxed),
-                    "Compose startup interrupted"
-                );
+                poll_startup(&mut sessions)?;
                 if let Some(dependencies) = self.healthy_dependencies.get(name) {
                     for dep in dependencies {
                         let (id, _) = &containers[dep];
-                        wait_healthy(root, id, generations[dep]).with_context(|| {
-                            format!("start Compose service {name}: waiting for healthy {dep}")
-                        })?;
+                        wait_healthy(root, id, generations[dep], platform, &mut sessions)
+                            .with_context(|| {
+                                format!("start Compose service {name}: waiting for healthy {dep}")
+                            })?;
                     }
                 }
                 let (id, running) = &containers[name];
@@ -1244,27 +1282,44 @@ impl State {
                     started.push((name.as_str(), id.as_str(), Some(generation)));
                     generation
                 };
+                if let Some(session) = sessions
+                    .as_deref()
+                    .and_then(|sessions| sessions.iter().find(|session| &session.service == name))
+                {
+                    ensure!(
+                        session.reader.generation() == generation,
+                        "Compose service {name} changed generation before foreground attachment"
+                    );
+                }
                 generations.insert(name.clone(), generation);
+            }
+            if sessions.is_some() {
+                poll_startup(&mut sessions)?;
             }
             Ok(generations)
         })();
         match result {
-            Ok(generations) => Ok(generations),
+            Ok(generations) => Ok(Some(generations)),
             Err(error) => match Self::stop_services(root, started.into_iter().rev()) {
+                Ok(()) if sessions.is_some() && error.is::<StartupInterrupted>() => Ok(None),
                 Ok(()) => Err(error),
                 Err(cleanup) => Err(error.context(format!("rollback failed: {cleanup:#}"))),
             },
         }
     }
 
-    fn stop(&self, root: &Path, name: &str) -> Result<()> {
+    fn stop(&self, root: &Path, name: &str, platform: ImagePlatform) -> Result<()> {
         let services = self.ordered_services(root, name)?;
+        let darwin = platform == ImagePlatform::DarwinArm64;
         Self::stop_services(
             root,
-            services
-                .iter()
-                .rev()
-                .map(|(service, view)| (service.as_str(), view.id.as_str(), None)),
+            services.iter().rev().map(|(service, view)| {
+                (
+                    service.as_str(),
+                    view.id.as_str(),
+                    darwin.then_some(view.generation),
+                )
+            }),
         )
     }
 
@@ -1401,7 +1456,7 @@ impl State {
             view.state == runtime::Status::Running,
             "Compose service {service} is not running"
         );
-        runtime::exec(root, &view.id, command, interactive, tty)
+        runtime::exec_generation(root, &view.id, command, interactive, tty, view.generation)
     }
 
     fn logs(root: &Path, name: &str, follow: bool, services: &[String]) -> Result<()> {
@@ -1470,22 +1525,26 @@ fn stream(sessions: &mut [Session], interruptible: bool) -> Result<()> {
     while (!interruptible || !INTERRUPTED.load(Ordering::Relaxed))
         && sessions.iter().any(|session| !session.done)
     {
-        let mut progress = false;
-        for session in sessions.iter_mut().filter(|session| !session.done) {
-            match session.reader.poll()? {
-                runtime::LogPoll::Chunk(chunk) => {
-                    session.write(&chunk.data, chunk.stderr)?;
-                    progress = true;
-                }
-                runtime::LogPoll::Pending => {}
-                runtime::LogPoll::End => session.done = true,
-            }
-        }
-        if !progress {
+        if !stream_once(sessions)? {
             std::thread::sleep(Duration::from_millis(25));
         }
     }
     Ok(())
+}
+
+fn stream_once(sessions: &mut [Session]) -> Result<bool> {
+    let mut progress = false;
+    for session in sessions.iter_mut().filter(|session| !session.done) {
+        match session.reader.poll()? {
+            runtime::LogPoll::Chunk(chunk) => {
+                session.write(&chunk.data, chunk.stderr)?;
+                progress = true;
+            }
+            runtime::LogPoll::Pending => {}
+            runtime::LogPoll::End => session.done = true,
+        }
+    }
+    Ok(progress)
 }
 
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
@@ -1683,12 +1742,6 @@ mod tests {
                     "volumes": [{"type": "bind", "source": "/does-not-exist", "target": "/data"}]
                 }),
                 "does not support host bind mounts",
-            ),
-            (
-                serde_json::json!({
-                    "depends_on": {"web": {"condition": "service_healthy", "required": true}}
-                }),
-                "does not support service_healthy",
             ),
         ] {
             let mut service = serde_json::json!({"image": "hello-darwin", "network_mode": "none"});

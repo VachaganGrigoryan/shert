@@ -204,7 +204,16 @@ fn base_image(
 ) -> Result<image::Image> {
     match image::resolve_for_platform(root, reference, platform) {
         Err(error) if error.downcast_ref::<image::MissingImage>().is_some() => {
-            image::pull(root, reference).with_context(|| format!("pull base image {reference}"))?;
+            if platform == image::ImagePlatform::DarwinArm64
+                && reference
+                    .parse::<oci_client::Reference>()?
+                    .digest()
+                    .is_none()
+            {
+                return Err(error).context("pull the Darwin base explicitly or pin it by digest");
+            }
+            image::pull(root, reference, platform)
+                .with_context(|| format!("pull base image {reference}"))?;
             image::resolve_for_platform(root, reference, platform)
         }
         other => other,
@@ -476,7 +485,7 @@ impl Build<'_> {
             return Ok(image::scratch(self.platform));
         }
         if self.platform == image::ImagePlatform::DarwinArm64 {
-            return image::resolve_for_platform(self.root, name, self.platform);
+            return base_image(self.root, name, self.platform);
         }
         if let Some(mapped) = mapping::resolve(&self.project, name)? {
             eprintln!(
@@ -613,11 +622,7 @@ impl Build<'_> {
             }
             &product.image
         } else {
-            image = if self.platform == image::ImagePlatform::DarwinArm64 {
-                image::resolve_for_platform(self.root, name, self.platform)?
-            } else {
-                base_image(self.root, name, self.platform)?
-            };
+            image = base_image(self.root, name, self.platform)?;
             &image
         };
         image::unpack(self.root, input_image, &dest)?;

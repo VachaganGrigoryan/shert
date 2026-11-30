@@ -38,6 +38,7 @@ pub struct HealthOverride {
 fn health_spec(
     config: &image::Config,
     over: Option<HealthOverride>,
+    platform: image::ImagePlatform,
 ) -> Result<Option<runtime::HealthSpec>> {
     let mut check = config.healthcheck.clone().unwrap_or_default();
     if let Some(over) = over {
@@ -62,6 +63,10 @@ fn health_spec(
         Some((mode, [])) if mode == "NONE" => return Ok(None),
         Some((mode, args)) if mode == "CMD" && !args.is_empty() => args.to_vec(),
         Some((mode, [script])) if mode == "CMD-SHELL" && !script.is_empty() => {
+            ensure!(
+                platform != image::ImagePlatform::DarwinArm64,
+                "Darwin health checks require an exec-form CMD with a native Mach-O executable"
+            );
             let mut shell = config.shell.clone();
             if shell.is_empty() {
                 shell = vec!["/bin/sh".into(), "-c".into()];
@@ -111,13 +116,9 @@ pub(crate) fn resolve_for_platform(
         image::resolve_for_platform(root, &options.reference, platform)?
     };
     let config = &image.config;
-    let health = health_spec(config, options.healthcheck)?;
+    let health = health_spec(config, options.healthcheck, platform)?;
     if platform == image::ImagePlatform::DarwinArm64 {
         ensure!(!options.tty, "the macOS preview does not support a TTY");
-        ensure!(
-            health.is_none(),
-            "the macOS preview does not support health checks"
-        );
         ensure!(
             config.user.is_empty() && options.user.as_deref().is_none_or(str::is_empty),
             "the macOS preview runs as the invoking user and does not support USER or --user"
@@ -193,4 +194,29 @@ pub fn create(root: &Path, network: runtime::Network, options: CreateOptions) ->
     runtime::create(root, false, network, launch, |path| {
         image::unpack(root, &image, path)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::ImagePlatform::DarwinArm64;
+
+    #[test]
+    fn darwin_health_validates_the_effective_test() -> Result<()> {
+        let mut image = image::Config::default();
+        image.healthcheck = Some(image::HealthConfig {
+            test: vec!["CMD-SHELL".into(), "echo ready".into()],
+            ..Default::default()
+        });
+        assert!(health_spec(&image, None, DarwinArm64).is_err());
+
+        let disabled = serde_json::from_str(r#"{"disable":true}"#)?;
+        assert!(health_spec(&image, Some(disabled), DarwinArm64)?.is_none());
+
+        let exec = serde_json::from_str(r#"{"test":["CMD","/bin/check"],"retries":2}"#)?;
+        let health = health_spec(&image, Some(exec), DarwinArm64)?.context("missing health")?;
+        assert_eq!(health.command, ["/bin/check"]);
+        assert_eq!(health.retries, 2);
+        Ok(())
+    }
 }
